@@ -150,15 +150,22 @@ namespace CatchCapture.Utilities
             ResizeMode = ResizeMode.NoResize;
             Topmost = true;
             
-            // ★ 오버레이 모드: 투명 창 활성화
-            AllowsTransparency = true; 
-            // 뒤에 동영상이 보이도록 반투명 검정 배경 사용 (값 조절 가능)
-            Background = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)); // 거의 투명하게 시작
+            // ★ [Fix] AllowsTransparency는 한 번만 설정 (생성 후 변경 불가)
+            // 오버레이 모드(동영상 배경 투과)에서만 true, 정지 캡처에서는 false (GPU 가속 유지)
+            AllowsTransparency = isOverlayMode;
             
-            // [수정] 오버레이 모드일 때만 처음부터 투명하게 시작 (Loaded에서 1로 복구)
-            // 일반 모드는 이미지가 있으므로 즉시 보여야 함
-            if (isOverlayMode) this.Opacity = 0; 
-            else this.Opacity = 1;
+            if (isOverlayMode)
+            {
+                // 뒤에 동영상이 보이도록 반투명 검정 배경 사용
+                Background = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0));
+                this.Opacity = 0; // Loaded에서 1로 복구
+            }
+            else
+            {
+                // 정지 캡처: 불투명 배경 (GPU 하드웨어 가속 유지)
+                Background = Brushes.Black;
+                this.Opacity = 1;
+            }
             
             Cursor = Cursors.Cross;
             ShowInTaskbar = false;
@@ -208,7 +215,7 @@ namespace CatchCapture.Utilities
                 screenCapture = cachedScreenshot;
                 screenImage.Source = screenCapture;
                 canvas.Background = Brushes.Transparent; // 이미지가 있으면 배경 투명 필요 없음
-                AllowsTransparency = false; // 이미지가 있으면 성능을 위해 투명 끄기
+                // ★ [Fix] AllowsTransparency는 이미 isOverlayMode 기반으로 설정됨 - 여기서 변경하지 않음
             }
             else
             {
@@ -259,6 +266,11 @@ namespace CatchCapture.Utilities
             { 
                 try 
                 { 
+                    // ★ [Fix] Topmost 토글로 WPF 렌더링 파이프라인 강제 활성화
+                    // 트레이 모드에서 핫키로 열 때 렌더링이 누락되는 것을 방지
+                    this.Topmost = false;
+                    this.Topmost = true;
+                    
                     Activate(); 
                     Focus(); 
                     
@@ -306,6 +318,15 @@ namespace CatchCapture.Utilities
 
                     // 모든 준비 완료 후 오버레이 표시 (깜빡임 방지)
                     this.Opacity = 1;
+                    
+                    // ★ [Fix] 렌더링 강제 갱신: 모든 자식 요소가 확실히 그려지도록 보장
+                    canvas.InvalidateVisual();
+                    canvas.UpdateLayout();
+                    if (selectionOverlay != null)
+                    {
+                        // 오버레이 Path 요소가 확실히 보이도록 재설정
+                        selectionOverlay.SetOverlayVisibility(Visibility.Visible);
+                    }
                 } 
                 catch { this.Opacity = 1; } 
             };

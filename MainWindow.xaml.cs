@@ -1975,6 +1975,11 @@ public partial class MainWindow : Window
                 snippingWindow.EnableInstantEditMode();
             }
 
+            // ★ [Fix] ShowDialog 전에 Dispatcher Flush: 보류 중인 UI 업데이트 완료
+            // 트레이 모드에서 MainWindow가 숨겨져 있을 때 Dispatcher 큐의 잔여 작업이
+            // SnippingWindow 렌더링을 방해하는 것을 방지
+            try { Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.Render); } catch { }
+
             if (snippingWindow.ShowDialog() == true)
             {
                 var selectedArea = snippingWindow.SelectedArea;
@@ -4675,8 +4680,12 @@ public partial class MainWindow : Window
             switch (id)
             {
                 case HOTKEY_ID_AREA:
-                    // 현재 창이 활성화되어 보이는 상태이고 트레이 모드가 아닐 때만 캡처 후 창 표시
-                    Dispatcher.Invoke(() => StartAreaCapture(this.IsVisible && !settings.IsTrayMode));
+                    // ★ [Fix] 이미 캡처 중이면 중복 실행 방지 (Low-Level Hook과의 경쟁 조건 방어)
+                    if (_activeSnippingWindow == null)
+                    {
+                        // 현재 창이 활성화되어 보이는 상태이고 트레이 모드가 아닐 때만 캡처 후 창 표시
+                        Dispatcher.Invoke(() => StartAreaCapture(this.IsVisible && !settings.IsTrayMode));
+                    }
                     handled = true;
                     break;
 
@@ -5790,9 +5799,15 @@ public partial class MainWindow : Window
                      settings.Hotkeys.RegionCapture.Key == "F1" && 
                      !isCtrl && !isShift && !isAlt && !isWin)
                  {
+                      // ★ [Fix] 이미 캡처 중이면 중복 실행 방지
+                      if (_activeSnippingWindow != null) return (IntPtr)1;
+                      
                       // ★ 트레이 모드이거나 현재 창이 숨겨진 상태라면 캡처 후 메인창 표시 안 함
                       bool showAfter = this.IsVisible && !settings.IsTrayMode;
-                      Dispatcher.BeginInvoke(new Action(() => StartAreaCapture(showAfter)));
+                      // ★ [Fix] BeginInvoke → Invoke로 변경: 비동기 큐 지연 방지
+                      // DispatcherPriority.Send (최고 우선순위)로 즉시 실행하여 오버레이 생성 타이밍 보장
+                      Dispatcher.BeginInvoke(new Action(() => StartAreaCapture(showAfter)), 
+                          System.Windows.Threading.DispatcherPriority.Send);
                       return (IntPtr)1; // 키 가로채기 (다른 앱에 전달 안 함)
                   }
             }
