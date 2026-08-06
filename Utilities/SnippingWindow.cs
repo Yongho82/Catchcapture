@@ -158,13 +158,13 @@ namespace CatchCapture.Utilities
             {
                 // 뒤에 동영상이 보이도록 반투명 검정 배경 사용
                 Background = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0));
-                this.Opacity = 0; // Loaded에서 1로 복구
+                this.Opacity = 1.0;
             }
             else
             {
                 // 정지 캡처: 불투명 배경 (GPU 하드웨어 가속 유지)
                 Background = Brushes.Black;
-                this.Opacity = 1;
+                this.Opacity = 1.0;
             }
             
             Cursor = Cursors.Cross;
@@ -197,7 +197,12 @@ namespace CatchCapture.Utilities
             
             Content = canvas;
 
-            screenImage = new Image();
+            screenImage = new Image
+            {
+                Width = vWidth,
+                Height = vHeight,
+                Stretch = Stretch.Fill
+            };
             Panel.SetZIndex(screenImage, -1);
             canvas.Children.Add(screenImage);
 
@@ -760,15 +765,18 @@ namespace CatchCapture.Utilities
                     return;
                 }
 
-                // Convert from WPF DIPs to device pixels and offset by virtual screen origin
-                var dpi = VisualTreeHelper.GetDpi(this);
-                int pxLeft = (int)Math.Round(finalRect.Left * dpi.DpiScaleX);
-                int pxTop = (int)Math.Round(finalRect.Top * dpi.DpiScaleY);
-                int pxWidth = (int)Math.Round(width * dpi.DpiScaleX);
-                int pxHeight = (int)Math.Round(height * dpi.DpiScaleY);
+                // Convert from WPF DIPs to physical device pixels using virtual screen bounds ratio
+                var vBounds = System.Windows.Forms.SystemInformation.VirtualScreen;
+                double scaleX = vWidth > 0 ? (double)vBounds.Width / vWidth : 1.0;
+                double scaleY = vHeight > 0 ? (double)vBounds.Height / vHeight : 1.0;
 
-                int globalX = (int)Math.Round(vLeft) + pxLeft;
-                int globalY = (int)Math.Round(vTop) + pxTop;
+                int pxLeft = (int)Math.Round(finalRect.Left * scaleX);
+                int pxTop = (int)Math.Round(finalRect.Top * scaleY);
+                int pxWidth = (int)Math.Round(width * scaleX);
+                int pxHeight = (int)Math.Round(height * scaleY);
+
+                int globalX = vBounds.X + pxLeft;
+                int globalY = vBounds.Y + pxTop;
 
                 SelectedArea = new Int32Rect(globalX, globalY, pxWidth, pxHeight);
 
@@ -1330,15 +1338,18 @@ namespace CatchCapture.Utilities
             
             currentSelectionRect = new Rect(canvasX, canvasY, screenRect.Width, screenRect.Height);
             
-            // DPI 변환
-            var dpi = VisualTreeHelper.GetDpi(this);
-            int pxLeft = (int)Math.Round(canvasX * dpi.DpiScaleX);
-            int pxTop = (int)Math.Round(canvasY * dpi.DpiScaleY);
-            int pxWidth = (int)Math.Round(screenRect.Width * dpi.DpiScaleX);
-            int pxHeight = (int)Math.Round(screenRect.Height * dpi.DpiScaleY);
+            // DPI 및 물리 영역 변환
+            var vBounds = System.Windows.Forms.SystemInformation.VirtualScreen;
+            double scaleX = vWidth > 0 ? (double)vBounds.Width / vWidth : 1.0;
+            double scaleY = vHeight > 0 ? (double)vBounds.Height / vHeight : 1.0;
 
-            int globalX = (int)Math.Round(vLeft) + pxLeft;
-            int globalY = (int)Math.Round(vTop) + pxTop;
+            int pxLeft = (int)Math.Round(canvasX * scaleX);
+            int pxTop = (int)Math.Round(canvasY * scaleY);
+            int pxWidth = (int)Math.Round(screenRect.Width * scaleX);
+            int pxHeight = (int)Math.Round(screenRect.Height * scaleY);
+
+            int globalX = vBounds.X + pxLeft;
+            int globalY = vBounds.Y + pxTop;
 
             SelectedArea = new Int32Rect(globalX, globalY, pxWidth, pxHeight);
 
@@ -1347,11 +1358,8 @@ namespace CatchCapture.Utilities
             {
                 if (screenCapture != null && pxWidth > 0 && pxHeight > 0)
                 {
-                    int relX = globalX - (int)Math.Round(vLeft);
-                    int relY = globalY - (int)Math.Round(vTop);
-
-                    relX = Math.Max(0, Math.Min(relX, screenCapture.PixelWidth - 1));
-                    relY = Math.Max(0, Math.Min(relY, screenCapture.PixelHeight - 1));
+                    int relX = Math.Max(0, Math.Min(pxLeft, screenCapture.PixelWidth - 1));
+                    int relY = Math.Max(0, Math.Min(pxTop, screenCapture.PixelHeight - 1));
                     int cw = Math.Max(0, Math.Min(pxWidth, screenCapture.PixelWidth - relX));
                     int ch = Math.Max(0, Math.Min(pxHeight, screenCapture.PixelHeight - relY));
 
@@ -4474,25 +4482,25 @@ namespace CatchCapture.Utilities
              double width = currentSelectionRect.Width;
              double height = currentSelectionRect.Height;
 
-             var dpi = VisualTreeHelper.GetDpi(this);
-             int pxLeft = (int)Math.Round(left * dpi.DpiScaleX);
-             int pxTop = (int)Math.Round(top * dpi.DpiScaleY);
-             int pxWidth = (int)Math.Round(width * dpi.DpiScaleX);
-             int pxHeight = (int)Math.Round(height * dpi.DpiScaleY);
+             var vBounds = System.Windows.Forms.SystemInformation.VirtualScreen;
+             double scaleX = vWidth > 0 ? (double)vBounds.Width / vWidth : 1.0;
+             double scaleY = vHeight > 0 ? (double)vBounds.Height / vHeight : 1.0;
 
-             int globalX = (int)Math.Round(vLeft) + pxLeft;
-             int globalY = (int)Math.Round(vTop) + pxTop;
+             int pxLeft = (int)Math.Round(left * scaleX);
+             int pxTop = (int)Math.Round(top * scaleY);
+             int pxWidth = (int)Math.Round(width * scaleX);
+             int pxHeight = (int)Math.Round(height * scaleY);
+
+             int globalX = vBounds.X + pxLeft;
+             int globalY = vBounds.Y + pxTop;
 
              SelectedArea = new Int32Rect(globalX, globalY, pxWidth, pxHeight);
 
              // Frozen Image 갱신
              if (screenCapture != null && pxWidth > 0 && pxHeight > 0)
              {
-                 int relX = globalX - (int)Math.Round(vLeft);
-                 int relY = globalY - (int)Math.Round(vTop);
-
-                 relX = Math.Max(0, Math.Min(relX, screenCapture.PixelWidth - 1));
-                 relY = Math.Max(0, Math.Min(relY, screenCapture.PixelHeight - 1));
+                 int relX = Math.Max(0, Math.Min(pxLeft, screenCapture.PixelWidth - 1));
+                 int relY = Math.Max(0, Math.Min(pxTop, screenCapture.PixelHeight - 1));
                  int cw = Math.Max(0, Math.Min(pxWidth, screenCapture.PixelWidth - relX));
                  int ch = Math.Max(0, Math.Min(pxHeight, screenCapture.PixelHeight - relY));
 

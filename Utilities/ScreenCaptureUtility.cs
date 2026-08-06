@@ -340,11 +340,12 @@ namespace CatchCapture.Utilities
         
         public static BitmapSource CaptureScreen()
         {
-            // Capture the entire virtual desktop across all monitors
-            int vx = (int)SystemParameters.VirtualScreenLeft;
-            int vy = (int)SystemParameters.VirtualScreenTop;
-            int vw = (int)SystemParameters.VirtualScreenWidth;
-            int vh = (int)SystemParameters.VirtualScreenHeight;
+            // Capture the entire virtual desktop across all monitors in physical pixels
+            var vBounds = WinForms.SystemInformation.VirtualScreen;
+            int vx = vBounds.X;
+            int vy = vBounds.Y;
+            int vw = Math.Max(1, vBounds.Width);
+            int vh = Math.Max(1, vBounds.Height);
 
             using (Bitmap bitmap = new Bitmap(vw, vh, PixelFormat.Format32bppRgb))
             {
@@ -357,14 +358,15 @@ namespace CatchCapture.Utilities
             }
         }
 
-        // Helper to get the virtual screen rectangle (multi-monitor bounds)
+        // Helper to get the virtual screen rectangle (multi-monitor physical bounds)
         public static System.Drawing.Rectangle GetVirtualScreenRectangle()
         {
+            var vBounds = WinForms.SystemInformation.VirtualScreen;
             return new System.Drawing.Rectangle(
-                (int)SystemParameters.VirtualScreenLeft,
-                (int)SystemParameters.VirtualScreenTop,
-                (int)SystemParameters.VirtualScreenWidth,
-                (int)SystemParameters.VirtualScreenHeight
+                vBounds.X,
+                vBounds.Y,
+                vBounds.Width,
+                vBounds.Height
             );
         }
 

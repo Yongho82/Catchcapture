@@ -100,7 +100,8 @@ namespace CatchCapture.Utilities
             RenderOptions.SetCachingHint(_overlayPath, CachingHint.Cache);
             RenderOptions.SetCacheInvalidationThresholdMinimum(_overlayPath, 0.5);
             RenderOptions.SetCacheInvalidationThresholdMaximum(_overlayPath, 2.0);
-            _overlayPath.CacheMode = new BitmapCache();
+            // BitmapCache 제거 (장시간 백그라운드 방치/디스플레이 끄기/D3D surface lost 후 UI 투명 굳음 버그 방지)
+            _overlayPath.CacheMode = null;
 
             _canvas.Children.Add(_overlayPath);
         }
@@ -136,8 +137,8 @@ namespace CatchCapture.Utilities
                 Visibility = Visibility.Collapsed
             };
             
-            // GPU 가속 적용 (부드러운 드래그)
-            _selectionRectangle.CacheMode = new BitmapCache { EnableClearType = false, SnapsToDevicePixels = true };
+            // BitmapCache 제거 (DirectX Surface lost로 인한 빨간 점선 미표시 고질병 방지)
+            _selectionRectangle.CacheMode = null;
             RenderOptions.SetEdgeMode(_selectionRectangle, EdgeMode.Aliased);
             
             _canvas.Children.Add(_selectionRectangle);
@@ -276,8 +277,9 @@ namespace CatchCapture.Utilities
 
             _pendingRect = new Rect(left, top, width, height);
             
-            // [최적화] 즉시 업데이트 (CompositionTarget.Rendering 대기 없이)
-            UpdateVisualsImmediate(_pendingRect);
+            // [Fix] 즉시 시각적 업데이트 (CompositionTarget.Rendering 틱 멈춤 현상과 무관하게 동기적 보장)
+            UpdateVisuals(_pendingRect);
+            _hasPendingUpdate = false;
         }
 
         /// <summary>
