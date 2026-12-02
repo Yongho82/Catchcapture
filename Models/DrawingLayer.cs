@@ -53,5 +53,36 @@ namespace CatchCapture.Models
         public bool IsInteractive { get; set; } = false;
         public double FillOpacity { get; set; } = 0.5;
         public double Rotation { get; set; } = 0;
+
+        public DrawingLayer Clone()
+        {
+            return new DrawingLayer
+            {
+                Type = Type,
+                Points = Points != null ? (Point[])Points.Clone() : null,
+                Color = Color,
+                Thickness = Thickness,
+                StartPoint = StartPoint,
+                EndPoint = EndPoint,
+                ShapeType = ShapeType,
+                IsFilled = IsFilled,
+                Text = Text,
+                TextPosition = TextPosition,
+                FontSize = FontSize,
+                FontWeight = FontWeight,
+                FontStyle = FontStyle,
+                FontFamily = FontFamily,
+                HasShadow = HasShadow,
+                HasUnderline = HasUnderline,
+                MosaicArea = MosaicArea,
+                MosaicPixelSize = MosaicPixelSize,
+                IsBlurred = IsBlurred,
+                LayerId = LayerId,
+                IsErased = IsErased,
+                IsInteractive = IsInteractive,
+                FillOpacity = FillOpacity,
+                Rotation = Rotation
+            };
+        }
     }
 }

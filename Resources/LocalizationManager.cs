@@ -25,16 +25,18 @@ namespace CatchCapture.Resources
         /// <summary>
         /// 현재 언어 설정
         /// </summary>
+        private static readonly CultureInfo FallbackEn = CultureInfo.GetCultureInfo("en");
+        private static readonly CultureInfo FallbackKo = CultureInfo.GetCultureInfo("ko");
+
         public static CultureInfo CurrentCulture
         {
             get => _currentCulture;
             set
             {
-                if (_currentCulture != value)
+                if (!Equals(_currentCulture, value))
                 {
                     _currentCulture = value;
                     CultureInfo.CurrentUICulture = value;
-                    CultureInfo.CurrentCulture = value;
                     UpdateResources();
                     LanguageChanged?.Invoke(null, EventArgs.Empty);
                 }
@@ -43,25 +45,45 @@ namespace CatchCapture.Resources
 
         private static void UpdateResources()
         {
-            if (System.Windows.Application.Current == null) return;
+            var app = System.Windows.Application.Current;
+            if (app == null) return;
 
-            // 모든 리소스 키를 반복하여 Application resources에 등록
-            // 이렇게 하면 XAML에서 {DynamicResource Key} 형식을 사용할 수 있습니다.
-            var resourceSet = _resourceManager?.GetResourceSet(_currentCulture, true, true);
-            if (resourceSet != null)
+            void Apply()
             {
-                foreach (System.Collections.DictionaryEntry entry in resourceSet)
+                try
                 {
-                    if (entry.Key == null) continue;
-                    
-                    string? key = entry.Key.ToString();
-                    if (key == null) continue;
+                    // 먼저 영문/한국어 폴백 키를 채우고 현재 언어 키로 덮어써 누락 키가 원문 키로 노출되지 않도록 함
+                    var fallbackSet = _resourceManager?.GetResourceSet(FallbackEn, true, false);
+                    if (fallbackSet != null)
+                    {
+                        foreach (System.Collections.DictionaryEntry entry in fallbackSet)
+                        {
+                            if (entry.Key?.ToString() is string k)
+                            {
+                                string v = (entry.Value?.ToString() ?? k).Replace("\\n", "\n").Replace("\\r", "\r");
+                                app.Resources[k] = v;
+                            }
+                        }
+                    }
 
-                    string value = entry.Value?.ToString() ?? key;
-                    value = value.Replace("\\n", "\n").Replace("\\r", "\r");
-                    System.Windows.Application.Current.Resources[key] = value;
+                    var resourceSet = _resourceManager?.GetResourceSet(_currentCulture, true, true);
+                    if (resourceSet != null)
+                    {
+                        foreach (System.Collections.DictionaryEntry entry in resourceSet)
+                        {
+                            if (entry.Key?.ToString() is string key)
+                            {
+                                string value = (entry.Value?.ToString() ?? key).Replace("\\n", "\n").Replace("\\r", "\r");
+                                app.Resources[key] = value;
+                            }
+                        }
+                    }
                 }
+                catch { }
             }
+
+            if (app.Dispatcher.CheckAccess()) Apply();
+            else app.Dispatcher.Invoke(Apply);
         }
 
         /// <summary>
@@ -98,7 +120,9 @@ namespace CatchCapture.Resources
 
             try
             {
-                var value = _resourceManager.GetString(key, _currentCulture);
+                var value = _resourceManager.GetString(key, _currentCulture)
+                            ?? _resourceManager.GetString(key, FallbackEn)
+                            ?? _resourceManager.GetString(key, FallbackKo);
                 if (value == null) return key;
                 return value.Replace("\\n", "\n").Replace("\\r", "\r");
             }

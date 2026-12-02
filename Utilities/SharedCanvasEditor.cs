@@ -200,29 +200,31 @@ namespace CatchCapture.Utilities
 
         private void FinalizeActiveTextEditing()
         {
-            if (SelectedObject is Canvas group)
+            foreach (var element in _drawnElements)
             {
-                var tb = FindTextBox(group);
-                if (tb != null && !tb.IsReadOnly)
+                if (element is Canvas group)
                 {
-                    tb.IsReadOnly = true;
-                    // 내부 UI 요소들을 찾아서 숨깁니다.
-                    foreach (var child in LogicalTreeHelper.GetChildren(group))
+                    var tb = FindTextBox(group);
+                    if (tb != null && !tb.IsReadOnly)
                     {
-                        if (child is Grid grid)
+                        tb.IsReadOnly = true;
+                        foreach (var child in LogicalTreeHelper.GetChildren(group))
                         {
-                            foreach (var gChild in grid.Children)
+                            if (child is Grid grid)
                             {
-                                if (gChild is Rectangle r && (r.StrokeDashArray != null || r.Cursor == Cursors.SizeNWSE || r.Cursor == Cursors.SizeAll))
-                                    r.Visibility = Visibility.Collapsed;
+                                foreach (var gChild in grid.Children)
+                                {
+                                    if (gChild is Rectangle r && (r.StrokeDashArray != null || r.Cursor == Cursors.SizeNWSE || r.Cursor == Cursors.SizeAll))
+                                        r.Visibility = Visibility.Collapsed;
+                                }
                             }
+                            if (child is StackPanel panel) panel.Visibility = Visibility.Collapsed;
                         }
-                        if (child is StackPanel panel) panel.Visibility = Visibility.Collapsed;
+                        group.Background = null;
                     }
-                    group.Background = null;
-                    _isEditingNumbering = false;
                 }
             }
+            _isEditingNumbering = false;
         }
 
         public void UpdateDrawing(Point currentPoint)
@@ -536,6 +538,7 @@ namespace CatchCapture.Utilities
                 _drawnElements.Remove(group);
                 RecalculateNextNumber();
                 _isEditingNumbering = false;
+                ActionOccurred?.Invoke();
             };
 
             // 리사이즈 로직
@@ -636,8 +639,12 @@ namespace CatchCapture.Utilities
                 }
             };
             badge.MouseLeftButtonUp += (s, e) => {
-                isDragging = false;
-                badge.ReleaseMouseCapture();
+                if (isDragging)
+                {
+                    isDragging = false;
+                    badge.ReleaseMouseCapture();
+                    ActionOccurred?.Invoke();
+                }
                 e.Handled = true;
             };
 
@@ -914,8 +921,12 @@ namespace CatchCapture.Utilities
                 }
             };
             group.MouseLeftButtonUp += (s, e) => {
-                isDragging = false;
-                group.ReleaseMouseCapture();
+                if (isDragging)
+                {
+                    isDragging = false;
+                    group.ReleaseMouseCapture();
+                    ActionOccurred?.Invoke();
+                }
             };
 
             UpdateBtnPos();

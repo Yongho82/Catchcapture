@@ -123,6 +123,7 @@ namespace CatchCapture
             Top = SystemParameters.VirtualScreenTop;
             Width = SystemParameters.VirtualScreenWidth;
             Height = SystemParameters.VirtualScreenHeight;
+            Utilities.DisplayCoordinateHelper.InstallVirtualScreenSpan(this);
 
             InitializeUI();
             
@@ -158,29 +159,13 @@ namespace CatchCapture
             try
             {
                 await Task.Delay(50); // Small delay to ensure clean state
-                
-                // Calculate total screen area in pixels (heuristic)
-                var source = PresentationSource.FromVisual(this);
-                double dpiX = 1.0, dpiY = 1.0;
-                if (source != null)
-                {
-                    dpiX = source.CompositionTarget.TransformToDevice.M11;
-                    dpiY = source.CompositionTarget.TransformToDevice.M22;
-                }
 
-                int pxX = (int)(Left * dpiX); // Likely 0 or negative depending on monitor setup
-                int pxY = (int)(Top * dpiY);
-                int pxW = (int)(Width * dpiX);
-                int pxH = (int)(Height * dpiY);
-                
-                // Use screen capture utility to get the full desktop image
-                // Assuming CaptureArea takes screen coordinates (pixels)
-                var area = new Int32Rect(pxX, pxY, pxW, pxH);
-                _fullScreenImage = Utilities.ScreenCaptureUtility.CaptureArea(area);
+                // VirtualScreen 물리 픽셀 전체 캡처 (DPI/다중모니터 일관)
+                _fullScreenImage = Utilities.ScreenCaptureUtility.CaptureScreen();
                 
                 if (_fullScreenImage != null)
                 {
-                    Background = new ImageBrush(_fullScreenImage);
+                    Background = new ImageBrush(_fullScreenImage) { Stretch = Stretch.Fill };
                 }
             }
             catch (Exception ex)
@@ -209,15 +194,16 @@ namespace CatchCapture
                 {
                     POINT pt;
                     GetCursorPos(out pt);
-                    _dragStartPoint = new Point(pt.X - Left, pt.Y - Top);
                     _isDragging = true;
 
                     Dispatcher.BeginInvoke(() => {
-                        // Don't hide highlight immediately
+                        if (!IsLoaded) return;
+                        Point localPt = PointFromScreen(new Point(pt.X, pt.Y));
+                        _dragStartPoint = localPt;
                         _selectionRect.Width = 0;
                         _selectionRect.Height = 0;
-                        Canvas.SetLeft(_selectionRect, _dragStartPoint.X);
-                        Canvas.SetTop(_selectionRect, _dragStartPoint.Y);
+                        Canvas.SetLeft(_selectionRect, localPt.X);
+                        Canvas.SetTop(_selectionRect, localPt.Y);
                     });
 
                     return (IntPtr)1; // Eat event
@@ -230,10 +216,11 @@ namespace CatchCapture
                         
                         POINT pt;
                         GetCursorPos(out pt);
-                        Point currentPos = new Point(pt.X - Left, pt.Y - Top);
-                        Vector diff = currentPos - _dragStartPoint;
 
                         Dispatcher.BeginInvoke(() => {
+                           if (!IsLoaded) return;
+                           Point currentPos = PointFromScreen(new Point(pt.X, pt.Y));
+                           Vector diff = currentPos - _dragStartPoint;
                            if (diff.Length < 5)
                            {
                                // Single Click: Capture Highlighted
@@ -267,11 +254,13 @@ namespace CatchCapture
                 {
                    POINT pt;
                    GetCursorPos(out pt);
-                   Point currentPos = new Point(pt.X - Left, pt.Y - Top);
+                   bool dragging = _isDragging;
 
-                   if (_isDragging)
-                   {
-                        Dispatcher.BeginInvoke(() => {
+                   Dispatcher.BeginInvoke(() => {
+                       if (!IsLoaded) return;
+                       Point currentPos = PointFromScreen(new Point(pt.X, pt.Y));
+                       if (dragging)
+                       {
                             double x = Math.Min(_dragStartPoint.X, currentPos.X);
                             double y = Math.Min(_dragStartPoint.Y, currentPos.Y);
                             double w = Math.Abs(currentPos.X - _dragStartPoint.X);
@@ -292,11 +281,8 @@ namespace CatchCapture
                                 _selectionRect.Visibility = Visibility.Visible;
                                 _infoText.Visibility = Visibility.Visible;
                             }
-                        });
-                   }
+                       }
 
-                   // Update Magnifier
-                   Dispatcher.BeginInvoke(() => {
                        UpdateMagnifier(currentPos);
                    });
                 }
@@ -422,39 +408,63 @@ namespace CatchCapture
             DetectElementUnderMouse(pt);
         }
 
+        private int _isDetectingElement;
+        private readonly int _currentPid = Process.GetCurrentProcess().Id;
+
         private void DetectElementUnderMouse(POINT screenPt)
         {
-            try
-            {
-                System.Windows.Point sysPt = new System.Windows.Point(screenPt.X, screenPt.Y);
-                var element = System.Windows.Automation.AutomationElement.FromPoint(sysPt);
+            // UIA COM 호출을 백그라운드에서 직렬 실행해 UI 스레드 프리징 방지
+            if (System.Threading.Interlocked.CompareExchange(ref _isDetectingElement, 1, 0) != 0)
+                return;
 
-                if (element != null)
+            _ = Task.Run(() =>
+            {
+                try
                 {
-                    if (element.Current.ProcessId == Process.GetCurrentProcess().Id)
+                    System.Windows.Point sysPt = new System.Windows.Point(screenPt.X, screenPt.Y);
+                    var element = System.Windows.Automation.AutomationElement.FromPoint(sysPt);
+                    if (element == null) return;
+
+                    var current = element.Current;
+                    if (current.ProcessId == _currentPid) return;
+
+                    Rect r = current.BoundingRectangle;
+                    if (r.IsEmpty || r.Width <= 0 || r.Height <= 0 || double.IsInfinity(r.Width) || double.IsInfinity(r.Height))
                         return;
 
-                    Rect r = element.Current.BoundingRectangle;
-                    if (r.Width == 0 || r.Height == 0) return;
-                    
-                    double localX = r.X - Left;
-                    double localY = r.Y - Top;
+                    _ = Dispatcher.BeginInvoke(() =>
+                    {
+                        if (!IsLoaded || _isDragging) return;
+                        try
+                        {
+                            Point localTL = PointFromScreen(r.TopLeft);
+                            Point localBR = PointFromScreen(r.BottomRight);
+                            double w = localBR.X - localTL.X;
+                            double h = localBR.Y - localTL.Y;
+                            if (w <= 0 || h <= 0) return;
 
-                    _currentElementRect = new Rect(localX, localY, r.Width, r.Height);
+                            _currentElementRect = new Rect(localTL.X, localTL.Y, w, h);
 
-                    Canvas.SetLeft(_highlightRect, localX);
-                    Canvas.SetTop(_highlightRect, localY);
-                    _highlightRect.Width = r.Width;
-                    _highlightRect.Height = r.Height;
-                    _highlightRect.Visibility = Visibility.Visible;
+                            Canvas.SetLeft(_highlightRect, localTL.X);
+                            Canvas.SetTop(_highlightRect, localTL.Y);
+                            _highlightRect.Width = w;
+                            _highlightRect.Height = h;
+                            _highlightRect.Visibility = Visibility.Visible;
 
-                    Canvas.SetLeft(_infoText, localX);
-                    Canvas.SetTop(_infoText, localY - 25 > 0 ? localY - 25 : localY + r.Height + 5);
-                    _infoText.Text = $"{(int)r.Width} x {(int)r.Height}";
-                    _infoText.Visibility = Visibility.Visible;
+                            Canvas.SetLeft(_infoText, localTL.X);
+                            Canvas.SetTop(_infoText, localTL.Y - 25 > 0 ? localTL.Y - 25 : localTL.Y + h + 5);
+                            _infoText.Text = $"{(int)Math.Round(r.Width)} x {(int)Math.Round(r.Height)}";
+                            _infoText.Visibility = Visibility.Visible;
+                        }
+                        catch { }
+                    });
                 }
-            }
-            catch { }
+                catch { }
+                finally
+                {
+                    System.Threading.Interlocked.Exchange(ref _isDetectingElement, 0);
+                }
+            });
         }
 
         private void CaptureArea(Rect rect)
@@ -464,24 +474,16 @@ namespace CatchCapture
 
             try 
             {
-                var source = PresentationSource.FromVisual(this);
-                double dpiX = 1.0, dpiY = 1.0;
-                if (source != null)
-                {
-                    dpiX = source.CompositionTarget.TransformToDevice.M11;
-                    dpiY = source.CompositionTarget.TransformToDevice.M22;
-                }
+                var cropRect = Utilities.DisplayCoordinateHelper.DipRectToBitmapRect(
+                    this,
+                    rect,
+                    _fullScreenImage.PixelWidth,
+                    _fullScreenImage.PixelHeight);
 
-                int x = (int)(rect.X * dpiX);
-                int y = (int)(rect.Y * dpiY);
-                int w = (int)(rect.Width * dpiX);
-                int h = (int)(rect.Height * dpiY);
-
-                // Check bounds within full screen image
-                if (x < 0) x = 0;
-                if (y < 0) y = 0;
-                if (x + w > _fullScreenImage.PixelWidth) w = _fullScreenImage.PixelWidth - x;
-                if (y + h > _fullScreenImage.PixelHeight) h = _fullScreenImage.PixelHeight - y;
+                int x = cropRect.X;
+                int y = cropRect.Y;
+                int w = cropRect.Width;
+                int h = cropRect.Height;
 
                 if (w > 0 && h > 0)
                 {
@@ -682,9 +684,10 @@ namespace CatchCapture
             {
                 magnifierBorder.Visibility = Visibility.Visible;
 
-                var dpi = VisualTreeHelper.GetDpi(this);
-                int centerX = (int)(mousePos.X * dpi.DpiScaleX);
-                int centerY = (int)(mousePos.Y * dpi.DpiScaleY);
+                var vBounds = Utilities.DisplayCoordinateHelper.GetPhysicalVirtualScreen();
+                Point screenPt = PointToScreen(mousePos);
+                int centerX = (int)Math.Round(screenPt.X) - vBounds.X;
+                int centerY = (int)Math.Round(screenPt.Y) - vBounds.Y;
 
                 // Zoomed Image
                 int cropSize = (int)(MagnifierSize / MagnificationFactor);

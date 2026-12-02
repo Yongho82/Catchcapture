@@ -46,6 +46,12 @@ namespace CatchCapture
             try { UpdateUIText(); } catch { }
             try { GeneratePreview(); } catch { }
         }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            LocalizationManager.LanguageChanged -= LocalizationManager_LanguageChanged;
+            base.OnClosed(e);
+        }
         private void UpdateUIText()
         {
             try

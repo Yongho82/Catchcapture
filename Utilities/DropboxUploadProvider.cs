@@ -51,10 +51,10 @@ namespace CatchCapture.Utilities
 
             try
             {
-                var request = new HttpRequestMessage(HttpMethod.Post, "https://api.dropboxapi.com/2/users/get_current_account");
+                using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.dropboxapi.com/2/users/get_current_account");
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _settings.DropboxAccessToken);
                 
-                var response = await client.SendAsync(request);
+                using var response = await client.SendAsync(request);
                 if (response.IsSuccessStatusCode)
                 {
                     var json = JObject.Parse(await response.Content.ReadAsStringAsync());
@@ -74,9 +74,9 @@ namespace CatchCapture.Utilities
             {
                 if (!string.IsNullOrEmpty(_settings.DropboxAccessToken))
                 {
-                    var request = new HttpRequestMessage(HttpMethod.Post, "https://api.dropboxapi.com/2/auth/token/revoke");
+                    using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.dropboxapi.com/2/auth/token/revoke");
                     request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _settings.DropboxAccessToken);
-                    await client.SendAsync(request);
+                    using var _ = await client.SendAsync(request);
                 }
             }
             catch { }
@@ -92,50 +92,54 @@ namespace CatchCapture.Utilities
         {
             // 1. 이전 로그인 시도가 있다면 취소
             _loginCts?.Cancel();
+            _loginCts?.Dispose();
             _loginCts = new CancellationTokenSource(TimeSpan.FromMinutes(2)); // 2분으로 연장
             var token = _loginCts.Token;
 
+            HttpListener? localListener = null;
             try
             {
-                // PKCE 준비 (보안 코드 생성)
+                // PKCE + CSRF state 준비
                 _codeVerifier = GenerateRandomString(64);
                 string codeChallenge = GenerateCodeChallenge(_codeVerifier);
+                string expectedState = GenerateRandomString(32);
 
                 // 이전 리스너가 있다면 정리
-                if (_listener != null && _listener.IsListening)
+                if (_listener != null)
                 {
-                    try { _listener.Stop(); } catch { }
+                    try { if (_listener.IsListening) _listener.Stop(); } catch { }
                     try { _listener.Close(); } catch { }
+                    _listener = null;
                 }
 
-                _listener = new HttpListener();
-                _listener.Prefixes.Add(RedirectUri);
+                localListener = new HttpListener();
+                localListener.Prefixes.Add(RedirectUri);
+                _listener = localListener;
                 
                 try
                 {
-                    _listener.Start();
+                    localListener.Start();
                 }
                 catch
                 {
                     // 포트 점유 해제를 위해 잠시 대기 후 재시도
-                    await Task.Delay(300);
-                    try { _listener.Start(); } catch { return false; }
+                    await Task.Delay(300, token);
+                    try { localListener.Start(); } catch { return false; }
                 }
 
-                // PKCE 파라미터(code_challenge) 추가
-                string authUrl = $"https://www.dropbox.com/oauth2/authorize?client_id={AppKey}&response_type=code&redirect_uri={UrlEncode(RedirectUri)}&token_access_type=offline&code_challenge={codeChallenge}&code_challenge_method=S256";
+                // PKCE 파라미터(code_challenge) + CSRF 방지 state 추가
+                string authUrl = $"https://www.dropbox.com/oauth2/authorize?client_id={AppKey}&response_type=code&redirect_uri={UrlEncode(RedirectUri)}&token_access_type=offline&code_challenge={codeChallenge}&code_challenge_method=S256&state={UrlEncode(expectedState)}";
                 Process.Start(new ProcessStartInfo { FileName = authUrl, UseShellExecute = true });
 
                 // 브라우저 응답 대기 (취소 토큰 적용)
                 HttpListenerContext context;
                 try
-                 {
-                    var contextTask = _listener.GetContextAsync();
+                {
+                    var contextTask = localListener.GetContextAsync();
                     var completedTask = await Task.WhenAny(contextTask, Task.Delay(-1, token));
                     
                     if (completedTask != contextTask)
                     {
-                        _listener.Stop();
                         return false; 
                     }
                     
@@ -143,11 +147,11 @@ namespace CatchCapture.Utilities
                 }
                 catch
                 {
-                    _listener?.Stop();
                     return false;
                 }
 
                 var code = context.Request.QueryString["code"];
+                var state = context.Request.QueryString["state"];
 
                 // 완료 페이지 HTML 응답 로직
                 string iconBase64 = GetAppIconBase64();
@@ -160,11 +164,10 @@ namespace CatchCapture.Utilities
                 context.Response.OutputStream.Close();
                 
                 await Task.Delay(500);
-                _listener.Stop();
-                _listener.Close();
-                _listener = null;
 
-                if (string.IsNullOrEmpty(code)) return false;
+                if (string.IsNullOrEmpty(code) || !string.Equals(state, expectedState, StringComparison.Ordinal))
+                    return false;
+
                 return await ExchangeCodeForTokenAsync(code);
             }
             catch (Exception ex)
@@ -174,6 +177,13 @@ namespace CatchCapture.Utilities
             }
             finally
             {
+                if (localListener != null)
+                {
+                    try { if (localListener.IsListening) localListener.Stop(); } catch { }
+                    try { localListener.Close(); } catch { }
+                    if (ReferenceEquals(_listener, localListener)) _listener = null;
+                }
+                _loginCts?.Dispose();
                 _loginCts = null;
             }
         }
@@ -331,7 +341,7 @@ namespace CatchCapture.Utilities
             {
                 return await ExecuteUploadAsync(imagePath);
             }
-            catch (Exception ex) when (ex.Message.Contains("401"))
+            catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.Unauthorized)
             {
                 if (await RefreshTokenAsync())
                 {
@@ -347,8 +357,8 @@ namespace CatchCapture.Utilities
             string dropboxPath = $"/CatchCapture/{fileName}";
 
             using (var fileStream = File.OpenRead(imagePath))
+            using (var request = new HttpRequestMessage(HttpMethod.Post, "https://content.dropboxapi.com/2/files/upload"))
             {
-                var request = new HttpRequestMessage(HttpMethod.Post, "https://content.dropboxapi.com/2/files/upload");
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _settings.DropboxAccessToken);
                 
                 var apiArg = JsonConvert.SerializeObject(new
@@ -362,15 +372,15 @@ namespace CatchCapture.Utilities
                 request.Content = new StreamContent(fileStream);
                 request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
 
-                var response = await client.SendAsync(request);
+                using var response = await client.SendAsync(request);
                 if (!response.IsSuccessStatusCode)
                 {
                     string error = await response.Content.ReadAsStringAsync();
-                    throw new Exception($"Dropbox Upload Error: {response.StatusCode} - {error}");
+                    throw new HttpRequestException($"Dropbox Upload Error: {(int)response.StatusCode} {response.StatusCode} - {error}", null, response.StatusCode);
                 }
             }
 
-            var linkRequest = new HttpRequestMessage(HttpMethod.Post, "https://api.dropboxapi.com/2/sharing/create_shared_link_with_settings");
+            using var linkRequest = new HttpRequestMessage(HttpMethod.Post, "https://api.dropboxapi.com/2/sharing/create_shared_link_with_settings");
             linkRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _settings.DropboxAccessToken);
             linkRequest.Content = new StringContent(JsonConvert.SerializeObject(new
             {
@@ -378,7 +388,7 @@ namespace CatchCapture.Utilities
                 settings = new { requested_visibility = "public" }
             }), Encoding.UTF8, "application/json");
 
-            var linkResponse = await client.SendAsync(linkRequest);
+            using var linkResponse = await client.SendAsync(linkRequest);
             var linkResponseString = await linkResponse.Content.ReadAsStringAsync();
 
             if (linkResponse.IsSuccessStatusCode)
@@ -397,7 +407,7 @@ namespace CatchCapture.Utilities
 
         private async Task<string> GetExistingLinkAsync(string dropboxPath)
         {
-            var request = new HttpRequestMessage(HttpMethod.Post, "https://api.dropboxapi.com/2/sharing/list_shared_links");
+            using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.dropboxapi.com/2/sharing/list_shared_links");
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _settings.DropboxAccessToken);
             request.Content = new StringContent(JsonConvert.SerializeObject(new
             {
@@ -405,7 +415,7 @@ namespace CatchCapture.Utilities
                 direct_only = true
             }), Encoding.UTF8, "application/json");
 
-            var response = await client.SendAsync(request);
+            using var response = await client.SendAsync(request);
             var responseString = await response.Content.ReadAsStringAsync();
 
             if (response.IsSuccessStatusCode)

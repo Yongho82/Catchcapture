@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic; 
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using CatchCapture.Utilities;
@@ -11,6 +14,9 @@ namespace CatchCapture.Models
     {
         private static Settings? _instance;
         private static Settings? _currentLoadingSettings;
+        private static readonly object _settingsLock = new object();
+        private const string DpapiPrefix = "DPAPI:";
+        private const string Pbkdf2Prefix = "PBKDF2$";
         // General
         public bool ShowSavePrompt { get; set; } = true;
         public bool ShowPreviewAfterCapture { get; set; } = false;
@@ -318,78 +324,97 @@ namespace CatchCapture.Models
 
         public static Settings Load()
         {
-            if (_instance != null) return _instance;
-            if (_currentLoadingSettings != null) return _currentLoadingSettings;
-
-            string settingsPath = GetSettingsPath();
-
-            if (!File.Exists(settingsPath))
+            lock (_settingsLock)
             {
-                // One-time import from legacy path if exists
-                string legacyPath = GetLegacySettingsPath();
-                if (File.Exists(legacyPath))
-                {
-                    try
-                    {
-                        string legacyJson = File.ReadAllText(legacyPath);
-                        var legacy = JsonSerializer.Deserialize<Settings>(legacyJson);
-                        if (legacy != null)
-                        {
-                            Save(legacy); // persist to new local appdata path
-                            return legacy;
-                        }
-                    }
-                    catch { /* ignore and create new */ }
-                }
-                var defaultSettings = new Settings();
-                Save(defaultSettings);
-                return defaultSettings;
-            }
+                if (_instance != null) return _instance;
+                if (_currentLoadingSettings != null) return _currentLoadingSettings;
 
-            try
-            {
-                string json = File.ReadAllText(settingsPath);
-                var settings = JsonSerializer.Deserialize<Settings>(json);
-                if (settings != null)
+                string settingsPath = GetSettingsPath();
+
+                if (!File.Exists(settingsPath))
                 {
-                // Safe Sync: only add missing parts, don't overwrite user choices
-                if (settings.SyncDefaults())
-                {
-                    try { Save(settings); } catch { } 
-                }
-                _currentLoadingSettings = settings;
-                try
-                {
-                    // Sync password from DB if missing in JSON
-                    if (string.IsNullOrEmpty(settings.NotePassword))
+                    // One-time import from legacy path if exists
+                    string legacyPath = GetLegacySettingsPath();
+                    if (File.Exists(legacyPath))
                     {
                         try
                         {
-                            var dbPwd = CatchCapture.Utilities.DatabaseManager.Instance.GetConfig("NotePassword");
-                            var dbHint = CatchCapture.Utilities.DatabaseManager.Instance.GetConfig("NotePasswordHint");
-                            if (!string.IsNullOrEmpty(dbPwd))
+                            string legacyJson = File.ReadAllText(legacyPath);
+                            var legacy = JsonSerializer.Deserialize<Settings>(legacyJson);
+                            if (legacy != null)
                             {
-                                settings.NotePassword = dbPwd;
-                                settings.NotePasswordHint = dbHint;
-                                var dbLock = CatchCapture.Utilities.DatabaseManager.Instance.GetConfig("IsNoteLockEnabled");
-                                settings.IsNoteLockEnabled = dbLock == "1";
+                                legacy.DecryptAndMigrateSecrets(out _);
+                                Save(legacy); // persist to new local appdata path
+                                _instance = legacy;
+                                return legacy;
                             }
                         }
-                        catch { }
+                        catch { /* ignore and create new */ }
                     }
+                    var defaultSettings = new Settings();
+                    Save(defaultSettings);
+                    _instance = defaultSettings;
+                    return defaultSettings;
                 }
-                finally
+
+                try
                 {
-                    _currentLoadingSettings = null;
+                    string json = File.ReadAllText(settingsPath);
+                    var settings = JsonSerializer.Deserialize<Settings>(json);
+                    if (settings != null)
+                    {
+                        bool needsMigrationSave = settings.SyncDefaults();
+                        if (settings.DecryptAndMigrateSecrets(out bool migratedSecrets))
+                        {
+                            needsMigrationSave = true;
+                        }
+
+                        _currentLoadingSettings = settings;
+                        try
+                        {
+                            // Sync password from DB if missing in JSON
+                            if (string.IsNullOrEmpty(settings.NotePassword))
+                            {
+                                try
+                                {
+                                    var dbPwd = CatchCapture.Utilities.DatabaseManager.Instance.GetConfig("NotePassword");
+                                    var dbHint = CatchCapture.Utilities.DatabaseManager.Instance.GetConfig("NotePasswordHint");
+                                    if (!string.IsNullOrEmpty(dbPwd))
+                                    {
+                                        settings.NotePassword = IsPasswordHashed(dbPwd) ? dbPwd : HashNotePassword(dbPwd);
+                                        settings.NotePasswordHint = dbHint;
+                                        var dbLock = CatchCapture.Utilities.DatabaseManager.Instance.GetConfig("IsNoteLockEnabled");
+                                        settings.IsNoteLockEnabled = dbLock == "1";
+                                        needsMigrationSave = true;
+                                    }
+                                }
+                                catch { }
+                            }
+                            else if (!IsPasswordHashed(settings.NotePassword))
+                            {
+                                settings.NotePassword = HashNotePassword(settings.NotePassword);
+                                needsMigrationSave = true;
+                            }
+                        }
+                        finally
+                        {
+                            _currentLoadingSettings = null;
+                        }
+
+                        if (needsMigrationSave || migratedSecrets)
+                        {
+                            try { TrySave(settings, out _); } catch { }
+                        }
+
+                        _instance = settings;
+                        return settings;
+                    }
+                    return new Settings();
                 }
-                _instance = settings;
-                return settings;
+                catch (Exception)
+                {
+                    return new Settings();
                 }
-                return new Settings();
-            }
-            catch (Exception)
-            {
-                return new Settings();
             }
         }
 
@@ -397,11 +422,14 @@ namespace CatchCapture.Models
         {
             if (!TrySave(settings, out string? error))
             {
-                System.Windows.MessageBox.Show($"설정 저장 실패: {error}", "오류");
+                System.Diagnostics.Debug.WriteLine($"설정 저장 실패: {error}");
             }
             else
             {
-                _instance = settings;
+                lock (_settingsLock)
+                {
+                    _instance = settings;
+                }
                 // ★ 저장 성공 시 모든 창에 알림
                 SettingsChanged?.Invoke(null, EventArgs.Empty);
             }
@@ -417,49 +445,219 @@ namespace CatchCapture.Models
         public static bool TrySave(Settings settings, out string? error)
         {
             error = null;
-            try
+            lock (_settingsLock)
             {
-                string settingsPath = GetSettingsPath();
-                var dir = Path.GetDirectoryName(settingsPath);
-                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
-
-                // Sanitize values before saving (NaN, Infinity check)
-                settings.Sanitize();
-
-                // Serialize
-                string json = JsonSerializer.Serialize(settings, new JsonSerializerOptions 
-                { 
-                    WriteIndented = true,
-                    NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals
-                });
-
-                // Atomic write: write to temp and replace
-                string tmp = settingsPath + ".tmp";
-                File.WriteAllText(tmp, json);
-                if (File.Exists(settingsPath))
-                {
-                    File.Replace(tmp, settingsPath, settingsPath + ".bak", ignoreMetadataErrors: true);
-                }
-                else
-                {
-                    File.Move(tmp, settingsPath);
-                }
-
-                // Sync password to DB
                 try
                 {
-                    CatchCapture.Utilities.DatabaseManager.Instance.SetConfig("NotePassword", settings.NotePassword);
-                    CatchCapture.Utilities.DatabaseManager.Instance.SetConfig("NotePasswordHint", settings.NotePasswordHint);
-                    CatchCapture.Utilities.DatabaseManager.Instance.SetConfig("IsNoteLockEnabled", settings.IsNoteLockEnabled ? "1" : "0");
-                }
-                catch { /* Ignore DB errors in setting save */ }
+                    string settingsPath = GetSettingsPath();
+                    var dir = Path.GetDirectoryName(settingsPath);
+                    if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
 
-                return true;
+                    // Sanitize values before saving (NaN, Infinity check)
+                    settings.Sanitize();
+
+                    // Encrypt sensitive secrets on a cloned copy so in-memory callers keep plaintext access
+                    var copyToSave = settings.Clone();
+                    if (!string.IsNullOrEmpty(copyToSave.NotePassword) && !IsPasswordHashed(copyToSave.NotePassword))
+                    {
+                        copyToSave.NotePassword = HashNotePassword(copyToSave.NotePassword);
+                        settings.NotePassword = copyToSave.NotePassword;
+                    }
+                    copyToSave.ImgBBApiKey = ProtectSecret(copyToSave.ImgBBApiKey);
+                    copyToSave.DropboxAccessToken = ProtectSecret(copyToSave.DropboxAccessToken);
+                    copyToSave.DropboxRefreshToken = ProtectSecret(copyToSave.DropboxRefreshToken);
+
+                    // Serialize
+                    string json = JsonSerializer.Serialize(copyToSave, new JsonSerializerOptions 
+                    { 
+                        WriteIndented = true,
+                        NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals
+                    });
+
+                    // Atomic write with unique temp file to avoid concurrent write collisions
+                    string tmp = $"{settingsPath}.{Guid.NewGuid():N}.tmp";
+                    File.WriteAllText(tmp, json);
+                    if (File.Exists(settingsPath))
+                    {
+                        File.Replace(tmp, settingsPath, settingsPath + ".bak", ignoreMetadataErrors: true);
+                    }
+                    else
+                    {
+                        File.Move(tmp, settingsPath);
+                    }
+
+                    // Sync hashed password (never plaintext) to DB
+                    try
+                    {
+                        CatchCapture.Utilities.DatabaseManager.Instance.SetConfig("NotePassword", copyToSave.NotePassword);
+                        CatchCapture.Utilities.DatabaseManager.Instance.SetConfig("NotePasswordHint", settings.NotePasswordHint);
+                        CatchCapture.Utilities.DatabaseManager.Instance.SetConfig("IsNoteLockEnabled", settings.IsNoteLockEnabled ? "1" : "0");
+                    }
+                    catch { /* Ignore DB errors in setting save */ }
+
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                    return false;
+                }
             }
-            catch (Exception ex)
+        }
+
+        public static bool IsPasswordHashed(string? stored)
+        {
+            return !string.IsNullOrEmpty(stored) && stored.StartsWith(Pbkdf2Prefix, StringComparison.Ordinal);
+        }
+
+        public static string HashNotePassword(string plainPassword)
+        {
+            byte[] salt = RandomNumberGenerator.GetBytes(16);
+            const int iterations = 100_000;
+            byte[] hash = Rfc2898DeriveBytes.Pbkdf2(
+                Encoding.UTF8.GetBytes(plainPassword.Trim()),
+                salt,
+                iterations,
+                HashAlgorithmName.SHA256,
+                32);
+            return $"{Pbkdf2Prefix}{iterations}${Convert.ToBase64String(salt)}${Convert.ToBase64String(hash)}";
+        }
+
+        public static bool VerifyNotePassword(string input, string? stored)
+        {
+            if (string.IsNullOrEmpty(stored)) return false;
+            string trimmed = input?.Trim() ?? string.Empty;
+
+            if (IsPasswordHashed(stored))
             {
-                error = ex.Message;
+                try
+                {
+                    var parts = stored.Split('$');
+                    if (parts.Length == 4 && int.TryParse(parts[1], out int iterations))
+                    {
+                        byte[] salt = Convert.FromBase64String(parts[2]);
+                        byte[] expected = Convert.FromBase64String(parts[3]);
+                        byte[] actual = Rfc2898DeriveBytes.Pbkdf2(
+                            Encoding.UTF8.GetBytes(trimmed),
+                            salt,
+                            iterations,
+                            HashAlgorithmName.SHA256,
+                            expected.Length);
+                        return CryptographicOperations.FixedTimeEquals(actual, expected);
+                    }
+                }
+                catch { return false; }
                 return false;
+            }
+
+            // Legacy plaintext fallback
+            return string.Equals(trimmed, stored, StringComparison.Ordinal);
+        }
+
+        private bool DecryptAndMigrateSecrets(out bool migrated)
+        {
+            migrated = false;
+            ImgBBApiKey = UnprotectSecret(ImgBBApiKey, out bool m1);
+            DropboxAccessToken = UnprotectSecret(DropboxAccessToken, out bool m2);
+            DropboxRefreshToken = UnprotectSecret(DropboxRefreshToken, out bool m3);
+            migrated = m1 || m2 || m3;
+            return migrated;
+        }
+
+        private static string ProtectSecret(string? value)
+        {
+            if (string.IsNullOrEmpty(value)) return string.Empty;
+            if (value.StartsWith(DpapiPrefix, StringComparison.Ordinal)) return value;
+            try
+            {
+                byte[] plain = Encoding.UTF8.GetBytes(value);
+                byte[] protectedBytes = DpapiProtect(plain);
+                return DpapiPrefix + Convert.ToBase64String(protectedBytes);
+            }
+            catch
+            {
+                return value;
+            }
+        }
+
+        private static string UnprotectSecret(string? value, out bool needsReEncryption)
+        {
+            needsReEncryption = false;
+            if (string.IsNullOrEmpty(value)) return string.Empty;
+            if (!value.StartsWith(DpapiPrefix, StringComparison.Ordinal))
+            {
+                needsReEncryption = true;
+                return value;
+            }
+            try
+            {
+                byte[] cipher = Convert.FromBase64String(value.Substring(DpapiPrefix.Length));
+                byte[] plain = DpapiUnprotect(cipher);
+                return Encoding.UTF8.GetString(plain);
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct DATA_BLOB
+        {
+            public int cbData;
+            public IntPtr pbData;
+        }
+
+        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool CryptProtectData(ref DATA_BLOB pDataIn, string? szDataDescr, IntPtr pOptionalEntropy, IntPtr pvReserved, IntPtr pPromptStruct, int dwFlags, ref DATA_BLOB pDataOut);
+
+        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool CryptUnprotectData(ref DATA_BLOB pDataIn, IntPtr ppszDataDescr, IntPtr pOptionalEntropy, IntPtr pvReserved, IntPtr pPromptStruct, int dwFlags, ref DATA_BLOB pDataOut);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr LocalFree(IntPtr hMem);
+
+        private static byte[] DpapiProtect(byte[] data)
+        {
+            DATA_BLOB inBlob = new DATA_BLOB();
+            DATA_BLOB outBlob = new DATA_BLOB();
+            try
+            {
+                inBlob.cbData = data.Length;
+                inBlob.pbData = Marshal.AllocHGlobal(data.Length);
+                Marshal.Copy(data, 0, inBlob.pbData, data.Length);
+                if (!CryptProtectData(ref inBlob, "CatchCapture", IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0, ref outBlob))
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                byte[] result = new byte[outBlob.cbData];
+                Marshal.Copy(outBlob.pbData, result, 0, outBlob.cbData);
+                return result;
+            }
+            finally
+            {
+                if (inBlob.pbData != IntPtr.Zero) Marshal.FreeHGlobal(inBlob.pbData);
+                if (outBlob.pbData != IntPtr.Zero) LocalFree(outBlob.pbData);
+            }
+        }
+
+        private static byte[] DpapiUnprotect(byte[] data)
+        {
+            DATA_BLOB inBlob = new DATA_BLOB();
+            DATA_BLOB outBlob = new DATA_BLOB();
+            try
+            {
+                inBlob.cbData = data.Length;
+                inBlob.pbData = Marshal.AllocHGlobal(data.Length);
+                Marshal.Copy(data, 0, inBlob.pbData, data.Length);
+                if (!CryptUnprotectData(ref inBlob, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0, ref outBlob))
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                byte[] result = new byte[outBlob.cbData];
+                Marshal.Copy(outBlob.pbData, result, 0, outBlob.cbData);
+                return result;
+            }
+            finally
+            {
+                if (inBlob.pbData != IntPtr.Zero) Marshal.FreeHGlobal(inBlob.pbData);
+                if (outBlob.pbData != IntPtr.Zero) LocalFree(outBlob.pbData);
             }
         }
 

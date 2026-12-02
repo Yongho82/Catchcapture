@@ -343,18 +343,19 @@ namespace CatchCapture
                     foreach (var t in tg.Children) if (t is RotateTransform r) rotation += r.Angle;
                 }
 
+                var shapeMeta = shape.Tag as ShapeMetadata;
                 layer = new CatchCapture.Models.DrawingLayer
                 {
                     // [수정] 현재 도구가 펜/형광펜인 경우 해당 레이어 타입으로 설정 (박스형 대응)
                     Type = (_editorManager.CurrentTool == "형광펜") ? DrawingLayerType.Highlight : 
                            (_editorManager.CurrentTool == "펜") ? DrawingLayerType.Pen : DrawingLayerType.Shape,
-                    ShapeType = (shape.Tag is ShapeMetadata meta) ? meta.ShapeType : _editorManager.CurrentShapeType, 
-                    StartPoint = startPoint,
-                    EndPoint = endPoint,
-                    Color = _editorManager.SelectedColor,
-                    Thickness = (_editorManager.CurrentTool == "펜") ? _editorManager.PenThickness : _editorManager.ShapeBorderThickness,
-                    IsFilled = (_editorManager.CurrentTool == "형광펜"),
-                    FillOpacity = (_editorManager.CurrentTool == "형광펜") ? _editorManager.HighlightOpacity : _editorManager.ShapeFillOpacity,
+                    ShapeType = shapeMeta != null ? shapeMeta.ShapeType : _editorManager.CurrentShapeType, 
+                    StartPoint = shapeMeta != null ? shapeMeta.StartPoint : startPoint,
+                    EndPoint = shapeMeta != null ? shapeMeta.EndPoint : endPoint,
+                    Color = shapeMeta != null ? shapeMeta.Color : _editorManager.SelectedColor,
+                    Thickness = shapeMeta != null ? shapeMeta.Thickness : ((_editorManager.CurrentTool == "펜") ? _editorManager.PenThickness : _editorManager.ShapeBorderThickness),
+                    IsFilled = shapeMeta != null ? shapeMeta.IsFilled : (_editorManager.CurrentTool == "형광펜"),
+                    FillOpacity = shapeMeta != null ? shapeMeta.FillOpacity : ((_editorManager.CurrentTool == "형광펜") ? _editorManager.HighlightOpacity : _editorManager.ShapeFillOpacity),
                     IsInteractive = true,
                     LayerId = nextLayerId++,
                     Rotation = rotation
@@ -500,17 +501,20 @@ namespace CatchCapture
             double imageWidth = currentImage.PixelWidth;
             double imageHeight = currentImage.PixelHeight;
 
-            // 화면 작업 영역 크기
-            double workAreaWidth = SystemParameters.WorkArea.Width;
-            double workAreaHeight = SystemParameters.WorkArea.Height;
+            // 현재 모니터 작업 영역 크기 (멀티모니터/고배율 노트북 대응)
+            var wa = CatchCapture.Utilities.DisplayCoordinateHelper.GetMonitorWorkAreaDip(this);
+            double workAreaWidth = wa.Width > 0 ? wa.Width : SystemParameters.WorkArea.Width;
+            double workAreaHeight = wa.Height > 0 ? wa.Height : SystemParameters.WorkArea.Height;
 
-            // 최대 창 크기 제한 (화면의 95%)
-            double maxWindowWidth = workAreaWidth * 0.95;
-            double maxWindowHeight = workAreaHeight * 0.95;
+            // 최대 창 크기 제한 (화면의 94%)
+            double maxWindowWidth = Math.Max(640, Math.Floor(workAreaWidth * 0.94));
+            double maxWindowHeight = Math.Max(460, Math.Floor(workAreaHeight * 0.94));
 
-            // 최소 창 크기 설정
-            double minWindowWidth = 1620; // 사용자가 원했던 기본 가로 사이즈로 복원 (기존 1200 -> 1520)
-            double minWindowHeight = 800; // XAML Height 기본값
+            // 최소 창 크기 설정 (작은 화면에서는 화면 비율에 맞춰 축소)
+            double minWindowWidth = Math.Min(1200, maxWindowWidth);
+            double minWindowHeight = Math.Min(700, maxWindowHeight);
+            this.MinWidth = Math.Min(this.MinWidth, maxWindowWidth);
+            this.MinHeight = Math.Min(this.MinHeight, maxWindowHeight);
 
             // UI 요소 크기 예상치
             double toolbarHeight = 100; // 상단 툴바 + 타이틀바
@@ -597,15 +601,20 @@ namespace CatchCapture
 
         private void CenterWindow()
         {
-            if (this.Owner != null)
+            var wa = CatchCapture.Utilities.DisplayCoordinateHelper.GetMonitorWorkAreaDip(this);
+            if (this.Owner != null && this.Owner.IsVisible)
             {
                 this.Left = this.Owner.Left + (this.Owner.Width - this.Width) / 2;
                 this.Top = this.Owner.Top + (this.Owner.Height - this.Height) / 2;
             }
             else
             {
-                this.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+                this.Left = wa.Left + Math.Max(0, (wa.Width - this.Width) / 2.0);
+                this.Top = wa.Top + Math.Max(0, (wa.Height - this.Height) / 2.0);
+                this.WindowStartupLocation = WindowStartupLocation.Manual;
             }
+
+            CatchCapture.Utilities.DisplayCoordinateHelper.FitWindowToMonitorWorkArea(this, 0.94, 0.94);
         }
 
         private void PreviewWindow_KeyDown(object sender, KeyEventArgs e)
@@ -1521,10 +1530,16 @@ namespace CatchCapture
                 layer.IsInteractive = false;
             }
             
-            // 화면의 편집 요소 제거
-            // 지우개 커서 등 일시적인 요소도 포함될 수 있으므로 Children 전체를 비우는 것이 깔끔함
-            // 단, 다른 로직에 영향이 없도록 조심 (현재 구조상 안전해 보임)
-            ImageCanvas.Children.Clear();
+            // 화면의 편집 요소만 제거 (PreviewImage, _edgePreviewImage, 힌트 라벨 등은 유지)
+            foreach (var el in drawnElements)
+            {
+                ImageCanvas.Children.Remove(el);
+            }
+            if (eraserCursor != null)
+            {
+                ImageCanvas.Children.Remove(eraserCursor);
+                eraserCursor = null;
+            }
             drawnElements.Clear();
             DeselectObject();
 
@@ -1616,14 +1631,9 @@ namespace CatchCapture
                 if (finalImage != null)
                 {
                     var settings = CatchCapture.Models.Settings.Load();
-                    if (!string.IsNullOrEmpty(settings.NotePassword) && !App.IsNoteAuthenticated)
+                    if (!NoteLockCheckWindow.EnsureUnlocked(settings, this))
                     {
-                        var lockWin = new NoteLockCheckWindow(settings.NotePassword, settings.NotePasswordHint);
-                        lockWin.Owner = this;
-                        if (lockWin.ShowDialog() != true)
-                        {
-                            return;
-                        }
+                        return;
                     }
 
                     // [Fix] 기존에 열린 노트 입력창이 있는지 확인 (새 노트 작성 중인 창 우선)
@@ -2522,6 +2532,7 @@ namespace CatchCapture
                 EraserToolButton,
                 MagicWandToolButton,
                 NumberingToolButton,
+                EdgeLineToolButton,
                 ImageLinkButton
             };
 
@@ -2704,21 +2715,38 @@ namespace CatchCapture
                 
                 // 2. Windows Share 대화상자 호출 (Windows 10 이상)
                 var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
-                
-                // DataTransferManager 가져오기
                 var dataTransferManager = Windows.ApplicationModel.DataTransfer.DataTransferManagerInterop.GetForWindow(hwnd);
-                
-                dataTransferManager.DataRequested += async (s, args) =>
+
+                Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.DataTransfer.DataTransferManager, Windows.ApplicationModel.DataTransfer.DataRequestedEventArgs>? handler = null;
+                handler = async (s, args) =>
                 {
-                    var request = args.Request;
-                    request.Data.Properties.Title = LocalizationManager.GetString("ShareTitle");
-                    request.Data.Properties.Description = LocalizationManager.GetString("ShareDescription");
-                    
-                    var storageFile = await Windows.Storage.StorageFile.GetFileFromPathAsync(tempPath);
-                    request.Data.SetStorageItems(new[] { storageFile });
-                    request.Data.SetBitmap(Windows.Storage.Streams.RandomAccessStreamReference.CreateFromFile(storageFile));
+                    if (handler != null)
+                    {
+                        try { s.DataRequested -= handler; } catch { }
+                    }
+                    var deferral = args.Request.GetDeferral();
+                    try
+                    {
+                        var request = args.Request;
+                        request.Data.Properties.Title = LocalizationManager.GetString("ShareTitle");
+                        request.Data.Properties.Description = LocalizationManager.GetString("ShareDescription");
+
+                        var storageFile = await Windows.Storage.StorageFile.GetFileFromPathAsync(tempPath);
+                        request.Data.SetStorageItems(new[] { storageFile });
+                        request.Data.SetBitmap(Windows.Storage.Streams.RandomAccessStreamReference.CreateFromFile(storageFile));
+                    }
+                    finally
+                    {
+                        deferral.Complete();
+                        _ = Task.Run(async () =>
+                        {
+                            await Task.Delay(30000);
+                            try { if (System.IO.File.Exists(tempPath)) System.IO.File.Delete(tempPath); } catch { }
+                        });
+                    }
                 };
-                
+                dataTransferManager.DataRequested += handler;
+
                 Windows.ApplicationModel.DataTransfer.DataTransferManagerInterop.ShowShareUIForWindow(hwnd);
             }
             catch (Exception ex)

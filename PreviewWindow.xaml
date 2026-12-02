@@ -6,7 +6,7 @@
         xmlns:controls="clr-namespace:CatchCapture.Controls"
         xmlns:local="clr-namespace:CatchCapture"
         mc:Ignorable="d"
-        Title="캐치캡처-이미지 편집" Height="800" Width="1620" MinWidth="1250"
+        Title="캐치캡처-이미지 편집" Height="740" Width="1200" MinWidth="640" MinHeight="460"
         WindowStartupLocation="CenterOwner"
         WindowStyle="None" AllowsTransparency="True"
         Background="Transparent"

@@ -41,7 +41,7 @@ namespace CatchCapture
             };
 
             this.MouseDown += (s, e) => { 
-                if (e.LeftButton == MouseButtonState.Pressed && e.ClickCount == 1) DragMove(); 
+                if (e.LeftButton == MouseButtonState.Pressed && e.ClickCount == 1) { try { DragMove(); } catch { } }
                 else if (e.LeftButton == MouseButtonState.Pressed && e.ClickCount == 2) ToggleMaximize();
             };
             
@@ -58,6 +58,7 @@ namespace CatchCapture
                     ResetHideTimer();
                 }
             };
+            this.Closed += (s, e) => { try { _hideHeaderTimer?.Stop(); } catch { } };
 
             this.StateChanged += NoteViewWindow_StateChanged;
             LoadWindowState();
@@ -235,7 +236,7 @@ namespace CatchCapture
                                             return $@"Source=""{fullPath}""";
                                         });
 
-                                        var flowDocument = (FlowDocument)System.Windows.Markup.XamlReader.Parse(correctedXaml);
+                                        var flowDocument = SafeXamlHelper.ParseFlowDocument(correctedXaml);
                                         flowDocument.PagePadding = new Thickness(0);
                                         // Compact layout
                                         foreach (var block in flowDocument.Blocks)

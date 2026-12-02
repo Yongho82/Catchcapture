@@ -7,6 +7,8 @@ using System.Diagnostics;
 using System.IO.Pipes;
 using System.IO;
 using System.Linq;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Windows.Media;
 using CatchCapture.Models;
 
@@ -18,19 +20,37 @@ namespace CatchCapture;
 public partial class App : Application
 {
     private static Mutex? _singleInstanceMutex;
+    private static bool _ownsMutex;
+    private static bool _shouldCleanupOnExit;
     private const string PipeName = "CatchCapture_ActivationPipe";
     private CancellationTokenSource? _pipeServerCts;
     public static bool IsNoteAuthenticated { get; set; } = false;
 
     protected override void OnStartup(StartupEventArgs e)
     {
-        bool createdNew;
-        _singleInstanceMutex = new Mutex(initiallyOwned: true, name: "Global\\CatchCapture_SingleInstance", out createdNew);
+        bool isRestart = e.Args.Any(a => a.Equals("--restart", StringComparison.OrdinalIgnoreCase));
+        bool createdNew = false;
+
+        // Use Local\ session-scoped mutex for single-instance desktop app (MSIX friendly)
+        const string mutexName = "Local\\CatchCapture_SingleInstance";
+        int maxAttempts = isRestart ? 30 : 1;
+        for (int i = 0; i < maxAttempts; i++)
+        {
+            _singleInstanceMutex?.Dispose();
+            _singleInstanceMutex = new Mutex(initiallyOwned: true, name: mutexName, out createdNew);
+            if (createdNew) break;
+            if (isRestart) Thread.Sleep(100);
+        }
+
+        _ownsMutex = createdNew;
+        _shouldCleanupOnExit = createdNew;
 
         if (!createdNew)
         {
-            // Already running: send activation signal via named pipe
+            // Already running: send activation signal via named pipe and exit without touching shared state
             SendActivationSignal();
+            _singleInstanceMutex?.Dispose();
+            _singleInstanceMutex = null;
             Shutdown();
             return;
         }
@@ -46,9 +66,9 @@ public partial class App : Application
         Settings.SettingsChanged += OnSettingsChanged;
 
         // 자동시작 여부 확인
-        bool isAutoStart = e.Args.Length > 0 && 
-                          (e.Args[0].Equals("/autostart", StringComparison.OrdinalIgnoreCase) || 
-                           e.Args[0].Equals("--autostart", StringComparison.OrdinalIgnoreCase));
+        bool isAutoStart = e.Args.Any(a =>
+            a.Equals("/autostart", StringComparison.OrdinalIgnoreCase) ||
+            a.Equals("--autostart", StringComparison.OrdinalIgnoreCase));
         
         // MainWindow 생성
         var mainWindow = new MainWindow(isAutoStart);
@@ -81,27 +101,49 @@ public partial class App : Application
 
     private void StartPipeServer()
     {
+        _pipeServerCts?.Cancel();
+        _pipeServerCts?.Dispose();
         _pipeServerCts = new CancellationTokenSource();
+        var token = _pipeServerCts.Token;
+
         Task.Run(async () =>
         {
-            while (!_pipeServerCts.Token.IsCancellationRequested)
+            while (!token.IsCancellationRequested)
             {
                 try
                 {
-                    using var server = new NamedPipeServerStream(PipeName, PipeDirection.In);
-                    await server.WaitForConnectionAsync(_pipeServerCts.Token);
-                    
+                    var pipeSecurity = new PipeSecurity();
+                    var currentUser = WindowsIdentity.GetCurrent().User;
+                    if (currentUser != null)
+                    {
+                        pipeSecurity.AddAccessRule(new PipeAccessRule(currentUser, PipeAccessRights.FullControl, AccessControlType.Allow));
+                    }
+
+                    using var server = NamedPipeServerStreamAcl.Create(
+                        PipeName,
+                        PipeDirection.In,
+                        1,
+                        PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous,
+                        0,
+                        0,
+                        pipeSecurity);
+
+                    await server.WaitForConnectionAsync(token);
+
+                    using var readCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    readCts.CancelAfter(TimeSpan.FromSeconds(2));
                     using var reader = new StreamReader(server);
-                    var message = await reader.ReadLineAsync();
-                    
+                    var message = await reader.ReadLineAsync(readCts.Token);
+
                     if (message == "ACTIVATE")
                     {
                         // Activate main window on UI thread
-                        Dispatcher.Invoke(() =>
+                        _ = Dispatcher.BeginInvoke(() =>
                         {
                             // Application.Current.MainWindow may change to SimpleModeWindow
                             // Search all windows to find the MainWindow instance
-                            var mainWindow = Application.Current.Windows.OfType<MainWindow>().FirstOrDefault();
+                            var mainWindow = Application.Current?.Windows.OfType<MainWindow>().FirstOrDefault();
                             if (mainWindow != null)
                             {
                                 mainWindow.ActivateWindow();
@@ -111,35 +153,51 @@ public partial class App : Application
                 }
                 catch (OperationCanceledException)
                 {
-                    break;
+                    if (token.IsCancellationRequested) break;
                 }
                 catch (Exception ex)
                 {
                     Debug.WriteLine($"Pipe server error: {ex.Message}");
+                    try { await Task.Delay(200, token); } catch { break; }
                 }
             }
-        }, _pipeServerCts.Token);
+        }, token);
     }
 
     protected override void OnExit(ExitEventArgs e)
     {
         try
         {
-            // [자동 백업] 앱 종료 시 변경사항이 있으면 백업 (최대 1초 대기)
-            CatchCapture.Utilities.DatabaseManager.Instance.CreateBackup().Wait(1000);
-
-            CatchCapture.Utilities.DatabaseManager.Instance.CleanupTempFiles();
-            
-            // 데이터 백업 및 Lock 해제 (내부에서 CloseConnection 호출됨)
-            CatchCapture.Utilities.DatabaseManager.Instance.RemoveLock();
-            
-            // DB 최적화 (VACUUM) 실행 (필요한 경우 다시 연결 열어서 수행)
-            // CatchCapture.Utilities.DatabaseManager.Instance.Vacuum(); // 종료 시 시간 걸리므로 제외 고려
-            // CatchCapture.Utilities.DatabaseManager.Instance.VacuumHistory();
-
+            Settings.SettingsChanged -= OnSettingsChanged;
             _pipeServerCts?.Cancel();
-            _singleInstanceMutex?.ReleaseMutex();
+            _pipeServerCts?.Dispose();
+            _pipeServerCts = null;
+
+            if (_shouldCleanupOnExit)
+            {
+                _shouldCleanupOnExit = false;
+
+                // [자동 백업] 앱 종료 시 변경사항이 있으면 백업 (Task.Run으로 UI 컨텍스트 데드락 방지)
+                try
+                {
+                    Task.Run(() => CatchCapture.Utilities.DatabaseManager.Instance.CreateBackup()).Wait(1000);
+                }
+                catch { }
+
+                CatchCapture.Utilities.DatabaseManager.Instance.CleanupTempFiles();
+
+                // 데이터 백업 및 Lock 해제 (내부에서 CloseConnection 호출됨)
+                CatchCapture.Utilities.DatabaseManager.Instance.RemoveLock();
+            }
+
+            if (_ownsMutex)
+            {
+                _ownsMutex = false;
+                try { _singleInstanceMutex?.ReleaseMutex(); } catch { }
+            }
+
             _singleInstanceMutex?.Dispose();
+            _singleInstanceMutex = null;
         }
         catch
         {
@@ -391,28 +449,47 @@ public partial class App : Application
     {
         try
         {
-            // Mutex 해제
-            if (_singleInstanceMutex != null)
+            if (Current is App app)
             {
-                _singleInstanceMutex.ReleaseMutex();
+                app._pipeServerCts?.Cancel();
+            }
+
+            // 새 프로세스가 시작되기 전에 백업/임시파일/DB 락을 선제 정리해 충돌 방지
+            if (_shouldCleanupOnExit)
+            {
+                _shouldCleanupOnExit = false;
+                try
+                {
+                    Task.Run(() => CatchCapture.Utilities.DatabaseManager.Instance.CreateBackup()).Wait(1000);
+                }
+                catch { }
+                try { CatchCapture.Utilities.DatabaseManager.Instance.CleanupTempFiles(); } catch { }
+                try { CatchCapture.Utilities.DatabaseManager.Instance.RemoveLock(); } catch { }
+            }
+
+            // Mutex 해제
+            if (_ownsMutex && _singleInstanceMutex != null)
+            {
+                _ownsMutex = false;
+                try { _singleInstanceMutex.ReleaseMutex(); } catch { }
                 _singleInstanceMutex.Dispose();
                 _singleInstanceMutex = null;
             }
 
-            // 파이프 서버 중지
-            // (인스턴스 접근이 어렵다면 생략 가능하거나 _pipeServerCts가 이미 정적 field가 아니라서 접근 불가할 수도 있음.
-            //  App 인스턴스를 통해 접근 필요하지만 여기서는 static context임.
-            //  _singleInstanceMutex가 static이므로 가장 중요한 부분은 처리됨.)
-            
-            // 새 프로세스 시작
+            // 새 프로세스 시작 (--restart 인자로 종료 대기 허용)
             string processPath = System.Environment.ProcessPath ?? System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName ?? "";
             if (!string.IsNullOrEmpty(processPath))
             {
-                System.Diagnostics.Process.Start(processPath);
+                System.Diagnostics.Process.Start(new ProcessStartInfo
+                {
+                    FileName = processPath,
+                    Arguments = "--restart",
+                    UseShellExecute = true
+                });
             }
         }
         catch { }
-        
+
         Application.Current.Shutdown();
     }
 }

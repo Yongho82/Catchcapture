@@ -24,7 +24,37 @@ namespace CatchCapture
             };
 
             UpdateUIText();
-            CatchCapture.Resources.LocalizationManager.LanguageChanged += (s, e) => UpdateUIText();
+            CatchCapture.Resources.LocalizationManager.LanguageChanged += OnLanguageChanged;
+        }
+
+        private void OnLanguageChanged(object? sender, EventArgs e)
+        {
+            Dispatcher.BeginInvoke(new Action(UpdateUIText));
+        }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            CatchCapture.Resources.LocalizationManager.LanguageChanged -= OnLanguageChanged;
+            base.OnClosed(e);
+        }
+
+        public static bool EnsureUnlocked(Settings settings, Window? owner = null)
+        {
+            if (!settings.IsNoteLockEnabled || App.IsNoteAuthenticated || string.IsNullOrEmpty(settings.NotePassword))
+                return true;
+
+            var lockWin = new NoteLockCheckWindow(settings.NotePassword, settings.NotePasswordHint);
+            if (owner != null && owner.IsVisible)
+            {
+                lockWin.Owner = owner;
+                lockWin.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            }
+            else
+            {
+                lockWin.WindowStartupLocation = WindowStartupLocation.CenterScreen;
+                lockWin.Topmost = true;
+            }
+            return lockWin.ShowDialog() == true;
         }
 
         private void UpdateUIText()
@@ -66,8 +96,8 @@ namespace CatchCapture
             string input = ((PbPassword.Visibility == Visibility.Visible) ? PbPassword.Password : TxtPasswordReveal.Text) ?? string.Empty;
             input = input.Trim(); 
 
-            // 1. Check actual password OR 2. Check Administrative Master Key
-            if (input == _correctPassword || IsMasterKey(input))
+            // Check hashed/stored password (backdoor master key removed)
+            if (Settings.VerifyNotePassword(input, _correctPassword))
             {
                 App.IsNoteAuthenticated = true;
                 DialogResult = true;
@@ -83,28 +113,6 @@ namespace CatchCapture
                 
                 if (PbPassword.Visibility == Visibility.Visible) PbPassword.Focus();
                 else TxtPasswordReveal.Focus();
-            }
-        }
-
-        private bool IsMasterKey(string input)
-        {
-            if (string.IsNullOrEmpty(input)) return false;
-            
-            string trimmedInput = input.Trim();
-
-            // For security: Compare against SHA256 hash only
-            using (SHA256 sha256Hash = SHA256.Create())
-            {
-                byte[] bytes = sha256Hash.ComputeHash(Encoding.UTF8.GetBytes(trimmedInput));
-                StringBuilder builder = new StringBuilder();
-                for (int i = 0; i < bytes.Length; i++)
-                {
-                    builder.Append(bytes[i].ToString("x2"));
-                }
-                
-                string calculatedHash = builder.ToString();
-                string expectedHash = "c719f11997ec13d99b3b3b4e57b8beef0cda859e8703bbf1e93255c055e3e32a";
-                return string.Equals(calculatedHash, expectedHash, StringComparison.OrdinalIgnoreCase);
             }
         }
 

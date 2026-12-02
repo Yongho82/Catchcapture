@@ -87,6 +87,12 @@ namespace CatchCapture.Utilities
 
         public static BitmapSource ApplyMosaic(BitmapSource source, Int32Rect area, int pixelSize, bool useBlur = false)
         {
+            // Bgra32 포맷 정규화 (Bgr24/Indexed8 등의 CopyPixels/stride 오류 방지)
+            if (source.Format != PixelFormats.Bgra32 && source.Format != PixelFormats.Pbgra32)
+            {
+                source = new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
+            }
+
             if (useBlur)
             {
                 // 블러 효과: 축소 후 부드러운 보간법(Linear)으로 확대

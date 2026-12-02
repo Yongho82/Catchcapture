@@ -6,7 +6,7 @@
         xmlns:local="clr-namespace:CatchCapture"
         mc:Ignorable="d"
         Title="캐치 캡처" Height="692" Width="430" 
-        MinWidth="430" MinHeight="692"
+        MinWidth="400" MinHeight="460"
         WindowStartupLocation="CenterScreen"
         WindowStyle="None" AllowsTransparency="True" 
         Background="Transparent"
@@ -323,8 +323,9 @@
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
 
-                    <!-- 왼쪽 버튼 영역 (전체 높이) -->
+                    <!-- 왼쪽 버튼 영역 (전체 높이, 작은 화면에서는 스크롤 가능) -->
                     <Border Grid.Column="0" Grid.RowSpan="2" Background="{DynamicResource ThemePanelBackground}" BorderThickness="0,0,1,0" BorderBrush="{DynamicResource ThemeBorder}" SnapsToDevicePixels="True">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" FocusVisualStyle="{x:Null}">
                         <StackPanel x:Name="CaptureButtonsPanel" Margin="0,12,0,12">
                             <Button x:Name="AreaCaptureButton" Style="{StaticResource SidebarButtonStyle}" Click="AreaCaptureButton_Click">
                                 <StackPanel Orientation="Horizontal">
@@ -807,6 +808,7 @@
                                 </Button>
                             </UniformGrid>
                         </StackPanel> <!-- 큰 StackPanel이 여기서 닫혀야 함 -->
+                        </ScrollViewer>
                     </Border>
 
                     <!-- 오른쪽 캡처 표시 영역 -->
@@ -884,6 +886,17 @@
                                         <StackPanel Orientation="Horizontal">
                                             <Image Source="/icons/histroy_note.png" Width="22" Height="22" Margin="0,0,8,0" RenderOptions.BitmapScalingMode="HighQuality"/>
                                             <TextBlock Text="히스토리" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" Style="{StaticResource ClearTextStyle}"/>
+                                        </StackPanel>
+                                    </Button>
+
+                                    <!-- 캐치노트 버튼 -->
+                                    <Button x:Name="BigCatchNoteButton" Click="BtnCatchNoteStore_Click" 
+                                            Style="{StaticResource EmptyStateButtonStyle}"
+                                            Margin="0,5"
+                                            ToolTip="캐치노트 (Microsoft Store)">
+                                        <StackPanel Orientation="Horizontal">
+                                            <Image Source="/icons/catch_note.png" Width="22" Height="22" Margin="0,0,8,0" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                            <TextBlock Text="캐치노트" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" Style="{StaticResource ClearTextStyle}"/>
                                         </StackPanel>
                                     </Button>
                                 </StackPanel>

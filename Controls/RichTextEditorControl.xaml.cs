@@ -21,9 +21,14 @@ namespace CatchCapture.Controls
     {
         private bool _isTextColorMode = false;
         private bool _isApplyingProperty = false;
+        private bool _isLanguageHooked = false;
         private List<FrameworkElement> _sliderPanels = new List<FrameworkElement>();
         private Color _currentTextColor = Colors.Black;
         private Color _currentHighlightColor = Colors.Transparent;
+        private static readonly System.Net.Http.HttpClient _sharedHttpClient = new System.Net.Http.HttpClient
+        {
+            Timeout = TimeSpan.FromSeconds(5)
+        };
 
         public RichTextEditorControl()
         {
@@ -107,7 +112,37 @@ namespace CatchCapture.Controls
             UpdateColorIndicators();
 
             UpdateUIText();
-            CatchCapture.Resources.LocalizationManager.LanguageChanged += (s, e) => UpdateUIText();
+            this.Loaded += RichTextEditorControl_Loaded;
+            this.Unloaded += RichTextEditorControl_Unloaded;
+            if (!_isLanguageHooked)
+            {
+                CatchCapture.Resources.LocalizationManager.LanguageChanged += OnLanguageChanged;
+                _isLanguageHooked = true;
+            }
+        }
+
+        private void RichTextEditorControl_Loaded(object sender, RoutedEventArgs e)
+        {
+            if (!_isLanguageHooked)
+            {
+                CatchCapture.Resources.LocalizationManager.LanguageChanged += OnLanguageChanged;
+                _isLanguageHooked = true;
+            }
+        }
+
+        private void RichTextEditorControl_Unloaded(object sender, RoutedEventArgs e)
+        {
+            if (_isLanguageHooked)
+            {
+                CatchCapture.Resources.LocalizationManager.LanguageChanged -= OnLanguageChanged;
+                _isLanguageHooked = false;
+            }
+            DataObject.RemovePastingHandler(RtbEditor, OnPaste);
+        }
+
+        private void OnLanguageChanged(object? sender, EventArgs e)
+        {
+            Dispatcher.BeginInvoke(new Action(UpdateUIText));
         }
 
         private void UpdateUIText()
@@ -749,7 +784,9 @@ namespace CatchCapture.Controls
 
             var btnEdit = new Button
             {
-                Content = "수정", FontSize = 11,
+                Content = LocalizationManager.GetString("Edit") ?? "수정",
+                Tag = "EditImageButton",
+                FontSize = 11,
                 Background = Brushes.Transparent, Foreground = Brushes.White,
                 BorderThickness = new Thickness(0), Cursor = Cursors.Hand,
                 VerticalAlignment = VerticalAlignment.Center, Padding = new Thickness(4, 0, 4, 0)
@@ -1022,30 +1059,25 @@ namespace CatchCapture.Controls
         {
             try
             {
-                using (var client = new System.Net.Http.HttpClient())
-                {
-                    client.Timeout = TimeSpan.FromSeconds(3);
-                    var html = await client.GetStringAsync(url);
-                    
-                    // Extract title from HTML
-                    var titleMatch = Regex.Match(html, @"<title[^>]*>(.*?)</title>", RegexOptions.IgnoreCase | RegexOptions.Singleline);
-                    if (titleMatch.Success)
-                    {
-                        string title = titleMatch.Groups[1].Value.Trim();
-                        title = System.Net.WebUtility.HtmlDecode(title);
-                        
-                        // Limit length
-                        if (title.Length > 50)
-                        {
-                            title = title.Substring(0, 50) + "...";
-                        }
+                var html = await _sharedHttpClient.GetStringAsync(url);
 
-                        // Update UI on dispatcher thread
-                        Dispatcher.Invoke(() =>
-                        {
-                            titleTextBlock.Text = title;
-                        });
+                // Extract title from HTML
+                var titleMatch = Regex.Match(html, @"<title[^>]*>(.*?)</title>", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+                if (titleMatch.Success)
+                {
+                    string title = titleMatch.Groups[1].Value.Trim();
+                    title = System.Net.WebUtility.HtmlDecode(title);
+
+                    if (title.Length > 50)
+                    {
+                        title = title.Substring(0, 50) + "...";
                     }
+
+                    if (!IsLoaded) return;
+                    _ = Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        if (IsLoaded) titleTextBlock.Text = title;
+                    }));
                 }
             }
             catch
@@ -1235,13 +1267,10 @@ namespace CatchCapture.Controls
                     return $@"Source=""{fullPath}""";
                 });
 
-                using (var ms = new System.IO.MemoryStream(System.Text.Encoding.UTF8.GetBytes(correctedXaml)))
-                {
-                    var flowDocument = (FlowDocument)System.Windows.Markup.XamlReader.Load(ms);
-                    RtbEditor.Document = flowDocument;
-                    RestoreImageBehaviors();
-                    HookHyperlinks(flowDocument); // Ensure hyperlinks are clickable
-                }
+                var flowDocument = SafeXamlHelper.ParseFlowDocument(correctedXaml);
+                RtbEditor.Document = flowDocument;
+                RestoreImageBehaviors();
+                HookHyperlinks(flowDocument); // Ensure hyperlinks are clickable
             }
             catch (Exception ex)
             {
@@ -1311,8 +1340,10 @@ namespace CatchCapture.Controls
                 slider = sp.Children.OfType<Slider>().FirstOrDefault();
                 sizeText = sp.Children.OfType<TextBlock>().FirstOrDefault(t => t.Text.EndsWith("px"));
 
-                // Hook Edit Button (find by Content since Name causes XAML collision)
-                var btnEdit = sp.Children.OfType<Button>().FirstOrDefault(b => b.Content?.ToString() == "수정");
+                // Hook Edit Button (match Tag first, keep legacy "수정" text fallback for existing notes)
+                var btnEdit = sp.Children.OfType<Button>().FirstOrDefault(b =>
+                    string.Equals(b.Tag?.ToString(), "EditImageButton", StringComparison.Ordinal) ||
+                    b.Content?.ToString() == "수정");
                 if (btnEdit != null)
                 {
                     btnEdit.Click += (s, e) => EditImage(image);
@@ -1752,36 +1783,15 @@ namespace CatchCapture.Controls
                      {
                          try 
                          {
-                             // Determine file extension and encoder based on settings
-                             string ext;
-                             BitmapEncoder encoder;
-                             switch (fileFormat)
+                             // Determine file extension based on settings
+                             string ext = fileFormat switch
                              {
-                                 case "WEBP":
-                                     ext = ".webp";
-                                     encoder = new WmpBitmapEncoder(); // WMP supports WebP-like compression
-                                     break;
-                                 case "JPG":
-                                 case "JPEG":
-                                     ext = ".jpg";
-                                     var jpgEncoder = new JpegBitmapEncoder();
-                                     jpgEncoder.QualityLevel = quality;
-                                     encoder = jpgEncoder;
-                                     break;
-                                 case "GIF":
-                                     ext = ".gif";
-                                     encoder = new GifBitmapEncoder();
-                                     break;
-                                 case "BMP":
-                                     ext = ".bmp";
-                                     encoder = new BmpBitmapEncoder();
-                                     break;
-                                 case "PNG":
-                                 default:
-                                     ext = ".png";
-                                     encoder = new PngBitmapEncoder();
-                                     break;
-                             }
+                                 "WEBP" => ".webp",
+                                 "JPG" or "JPEG" => ".jpg",
+                                 "GIF" => ".gif",
+                                 "BMP" => ".bmp",
+                                 _ => ".png"
+                             };
 
                              // [Modified] Generate filename with correct extension (Prioritize Original Name)
                              string fileName;
@@ -1830,11 +1840,10 @@ namespace CatchCapture.Controls
                                  fullPath = System.IO.Path.Combine(finalDir, fileName);
                              }
                              
-                             // Save to file
+                             // Save to file (supports real WebP via ImageSharp as well as PNG/JPG/BMP/GIF)
                              using (var fileStream = new FileStream(fullPath, FileMode.Create))
                              {
-                                 encoder.Frames.Add(BitmapFrame.Create(bs));
-                                 encoder.Save(fileStream);
+                                 ScreenCaptureUtility.SaveImageToStream(bs, fileStream, fileFormat, quality);
                              }
                              
                              // Replace Image Source with new file-based BitmapImage
@@ -1860,6 +1869,40 @@ namespace CatchCapture.Controls
             }
         }
             
+        private async Task PasteRemoteImageAsync(string url)
+        {
+            try
+            {
+                var uri = new Uri(url);
+                using var req = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, uri);
+                req.Headers.TryAddWithoutValidation("Referer", $"{uri.Scheme}://{uri.Host}/");
+                req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
+
+                using var resp = await _sharedHttpClient.SendAsync(req);
+                if (!resp.IsSuccessStatusCode) return;
+
+                var imageBytes = await resp.Content.ReadAsByteArrayAsync();
+                if (imageBytes.Length <= 100) return;
+
+                using var ms = new MemoryStream(imageBytes);
+                var bitmapImg = new BitmapImage();
+                bitmapImg.BeginInit();
+                bitmapImg.StreamSource = ms;
+                bitmapImg.CacheOption = BitmapCacheOption.OnLoad;
+                bitmapImg.EndInit();
+                bitmapImg.Freeze();
+
+                if (bitmapImg.PixelWidth > 1 && bitmapImg.PixelHeight > 1 && IsLoaded)
+                {
+                    await Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        if (IsLoaded) InsertImage(bitmapImg);
+                    }));
+                }
+            }
+            catch { }
+        }
+
         private void OnPaste(object sender, DataObjectPastingEventArgs e)
         {
             // [Fix] Excel Detection: When pasting from Excel, force image conversion to preserve table layout and styling.
@@ -1982,39 +2025,7 @@ namespace CatchCapture.Controls
                                     string url = srcMatch.Groups[1].Value;
                                     if (url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
                                     {
-                                        try
-                                        {
-                                            // Referer 헤더를 추가하여 이미지 다운로드
-                                            using (var httpClient = new System.Net.Http.HttpClient())
-                                            {
-                                                // URL에서 도메인 추출하여 Referer로 사용
-                                                var uri = new Uri(url);
-                                                string referer = $"{uri.Scheme}://{uri.Host}/";
-                                                httpClient.DefaultRequestHeaders.Add("Referer", referer);
-                                                httpClient.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
-                                                
-                                                var imageBytes = httpClient.GetByteArrayAsync(url).Result;
-                                                
-                                                if (imageBytes.Length > 100) // 1x1 투명 이미지는 보통 100바이트 미만
-                                                {
-                                                    using (var ms = new MemoryStream(imageBytes))
-                                                    {
-                                                        var bitmapImg = new BitmapImage();
-                                                        bitmapImg.BeginInit();
-                                                        bitmapImg.StreamSource = ms;
-                                                        bitmapImg.CacheOption = BitmapCacheOption.OnLoad;
-                                                        bitmapImg.EndInit();
-                                                        bitmapImg.Freeze();
-                                                        
-                                                        if (bitmapImg.PixelWidth > 1 && bitmapImg.PixelHeight > 1)
-                                                        {
-                                                            InsertImage(bitmapImg);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        catch { }
+                                        _ = PasteRemoteImageAsync(url);
                                     }
                                     else if (url.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase))
                                     {

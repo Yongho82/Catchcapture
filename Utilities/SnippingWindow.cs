@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -6,6 +7,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using System.Windows.Documents;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Collections.Generic;
 using System.Linq;
@@ -27,12 +29,35 @@ namespace CatchCapture.Utilities
         private readonly TextBlock? infoTextBlock;
         private Image screenImage;
         private BitmapSource? screenCapture;
+        private BitmapSource? _magnifierCapture; // 오버레이 모드 돋보기 전용 스냅샷 (확정 캡처와 분리)
+        private readonly CancellationTokenSource _captureCts = new CancellationTokenSource();
+        private bool _isClosing = false;
+        private int _excludeCaptureDepth = 0;
+        private Action<Rect>? _mosaicRequiredHandler;
+        private Action? _actionOccurredHandler;
+
+        private static readonly ConcurrentDictionary<string, ImageSource> _iconCache = new(StringComparer.OrdinalIgnoreCase);
+
+        private static ImageSource? GetCachedIcon(string iconPath)
+        {
+            if (string.IsNullOrEmpty(iconPath)) return null;
+            return _iconCache.GetOrAdd(iconPath, key =>
+            {
+                var bi = new BitmapImage();
+                bi.BeginInit();
+                bi.UriSource = new Uri($"pack://application:,,,/icons/{key}", UriKind.Absolute);
+                bi.CacheOption = BitmapCacheOption.OnLoad;
+                bi.EndInit();
+                if (bi.CanFreeze) bi.Freeze();
+                return bi;
+            });
+        }
 
         // Virtual screen bounds
-        private readonly double vLeft;
-        private readonly double vTop;
-        private readonly double vWidth;
-        private readonly double vHeight;
+        private double vLeft;
+        private double vTop;
+        private double vWidth;
+        private double vHeight;
         private bool disposed = false;
         private System.Windows.Threading.DispatcherTimer? memoryCleanupTimer;
         private bool instantEditMode = false; 
@@ -232,6 +257,31 @@ namespace CatchCapture.Utilities
             // 통합 오버레이 클래스 초기화 (기존 직접 생성하던 Geometry/Path/Rectangle 대체)
             selectionOverlay = new CaptureSelectionOverlay(canvas);
             if (selectionOverlay != null) selectionOverlay.CornerRadius = _cornerRadius;
+
+            // 혼합 DPI 듀얼/멀티 모니터 환경에서도 물리 가상 화면 전체와 1:1 정렬되도록 고정
+            DisplayCoordinateHelper.InstallVirtualScreenSpan(this, dipBounds =>
+            {
+                vLeft = dipBounds.Left;
+                vTop = dipBounds.Top;
+                vWidth = Math.Max(100, dipBounds.Width);
+                vHeight = Math.Max(100, dipBounds.Height);
+
+                canvas.Width = vWidth;
+                canvas.Height = vHeight;
+                screenImage.Width = vWidth;
+                screenImage.Height = vHeight;
+                if (_drawingCanvas != null)
+                {
+                    _drawingCanvas.Width = vWidth;
+                    _drawingCanvas.Height = vHeight;
+                }
+                selectionOverlay?.UpdateVirtualBounds(vWidth, vHeight);
+
+                if (infoTextBlock != null)
+                {
+                    Canvas.SetLeft(infoTextBlock, Math.Max(0, (vWidth - 300) / 2));
+                }
+            });
             
             // 가이드 텍스트 (옵션)
             if (showGuideText)
@@ -288,37 +338,44 @@ namespace CatchCapture.Utilities
                     CreateMagnifier();
                     
                     // [수정] 오버레이 모드에서도 돋보기를 사용할 수 있도록 백그라운드에서 조용히 캡처 수행
-                    if (isOverlayMode && screenCapture == null)
+                    if (isOverlayMode && screenCapture == null && _magnifierCapture == null && (showMagnifier || showColorPalette))
                     {
+                        var token = _captureCts.Token;
+                        var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+                        BeginExcludeFromCapture(hwnd);
+
                         _ = Task.Run(() =>
                         {
                             try
                             {
-                                var hwnd = IntPtr.Zero;
-                                Dispatcher.Invoke(() => hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle);
-                                
-                                // 자신의 창은 캡처에서 제외
-                                ScreenCaptureUtility.SetWindowDisplayAffinity(hwnd, ScreenCaptureUtility.WDA_EXCLUDEFROMCAPTURE);
-                                System.Threading.Thread.Sleep(30); // UI 안정화 대기 (줄임)
-                                
+                                if (token.IsCancellationRequested) return;
+                                Thread.Sleep(30); // UI 안정화 대기
+                                if (token.IsCancellationRequested) return;
+
                                 var fullScreen = ScreenCaptureUtility.CaptureScreen();
-                                if (fullScreen != null)
+                                if (fullScreen != null && !token.IsCancellationRequested)
                                 {
-                                    fullScreen.Freeze();
+                                    if (fullScreen.CanFreeze) fullScreen.Freeze();
                                     Dispatcher.BeginInvoke(() =>
                                     {
-                                        // 사용자가 아직 드래그를 완료하기 전이라면 백그라운드 이미지를 돋보기용으로 설정
-                                        if (screenCapture == null)
+                                        if (_isClosing || disposed || token.IsCancellationRequested) return;
+                                        _magnifierCapture = fullScreen;
+                                        if (!isSelecting && screenCapture == null)
                                         {
-                                            screenCapture = fullScreen;
                                             UpdateMagnifier(Mouse.GetPosition(canvas));
                                         }
                                     });
                                 }
-                                ScreenCaptureUtility.SetWindowDisplayAffinity(hwnd, ScreenCaptureUtility.WDA_NONE);
                             }
                             catch { }
-                        });
+                            finally
+                            {
+                                if (!Dispatcher.HasShutdownStarted)
+                                {
+                                    Dispatcher.BeginInvoke(() => EndExcludeFromCapture(hwnd));
+                                }
+                            }
+                        }, token);
                     }
 
                     // 모든 준비 완료 후 오버레이 표시 (깜빡임 방지)
@@ -335,8 +392,6 @@ namespace CatchCapture.Utilities
                 } 
                 catch { this.Opacity = 1; } 
             };
-
-            // 비동기 캡처 제거: 어둡게 되는 시점과 즉시 상호작용 가능 상태를 일치시킴
 
             // moveStopwatch.Start(); // Removed
             magnifierStopwatch.Start();
@@ -378,12 +433,33 @@ namespace CatchCapture.Utilities
             }
             catch { _editorManager.SelectedColor = Colors.Red; }
 
-            _editorManager.MosaicRequired += (rect) => ApplyMosaic(rect);
+            _mosaicRequiredHandler = rect => ApplyMosaic(rect);
+            _actionOccurredHandler = () => redoStack.Clear();
+            _editorManager.MosaicRequired += _mosaicRequiredHandler;
             _editorManager.ElementAdded += OnElementAdded;
-            _editorManager.ActionOccurred += () => redoStack.Clear();
+            _editorManager.ActionOccurred += _actionOccurredHandler;
 
             // 언어 변경 이벤트 구독: 즉시편집 UI 텍스트 런타임 갱신
             try { LocalizationManager.LanguageChanged += OnLanguageChanged; } catch { }
+        }
+
+        private void BeginExcludeFromCapture(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero || _isClosing || disposed) return;
+            _excludeCaptureDepth++;
+            if (_excludeCaptureDepth == 1)
+            {
+                try { ScreenCaptureUtility.SetWindowDisplayAffinity(hwnd, ScreenCaptureUtility.WDA_EXCLUDEFROMCAPTURE); } catch { }
+            }
+        }
+
+        private void EndExcludeFromCapture(IntPtr hwnd)
+        {
+            if (_excludeCaptureDepth > 0) _excludeCaptureDepth--;
+            if (_excludeCaptureDepth == 0 && hwnd != IntPtr.Zero && !_isClosing && !disposed)
+            {
+                try { ScreenCaptureUtility.SetWindowDisplayAffinity(hwnd, ScreenCaptureUtility.WDA_NONE); } catch { }
+            }
         }
 
         private void SnippingWindow_PreviewKeyDown(object sender, KeyEventArgs e)
@@ -409,7 +485,11 @@ namespace CatchCapture.Utilities
             // [수정] ESC 키는 항상 동작 (영역 선택 전에도 취소 가능)
             if (e.Key == Key.Escape)
             {
-                DialogResult = false;
+                _isClosing = true;
+                IsCancelled = true;
+                SelectedFrozenImage = null;
+                try { _captureCts.Cancel(); } catch { }
+                try { DialogResult = false; } catch { }
                 Close();
                 e.Handled = true;
                 return;
@@ -765,18 +845,13 @@ namespace CatchCapture.Utilities
                     return;
                 }
 
-                // Convert from WPF DIPs to physical device pixels using virtual screen bounds ratio
-                var vBounds = System.Windows.Forms.SystemInformation.VirtualScreen;
-                double scaleX = vWidth > 0 ? (double)vBounds.Width / vWidth : 1.0;
-                double scaleY = vHeight > 0 ? (double)vBounds.Height / vHeight : 1.0;
-
-                int pxLeft = (int)Math.Round(finalRect.Left * scaleX);
-                int pxTop = (int)Math.Round(finalRect.Top * scaleY);
-                int pxWidth = (int)Math.Round(width * scaleX);
-                int pxHeight = (int)Math.Round(height * scaleY);
-
-                int globalX = vBounds.X + pxLeft;
-                int globalY = vBounds.Y + pxTop;
+                // Convert from WPF DIPs to exact physical device pixels via PresentationSource/PointToScreen
+                Point ptTopLeft = canvas.PointToScreen(finalRect.TopLeft);
+                Point ptBottomRight = canvas.PointToScreen(finalRect.BottomRight);
+                int globalX = (int)Math.Round(ptTopLeft.X);
+                int globalY = (int)Math.Round(ptTopLeft.Y);
+                int pxWidth = Math.Max(1, (int)Math.Round(ptBottomRight.X - ptTopLeft.X));
+                int pxHeight = Math.Max(1, (int)Math.Round(ptBottomRight.Y - ptTopLeft.Y));
 
                 SelectedArea = new Int32Rect(globalX, globalY, pxWidth, pxHeight);
 
@@ -786,53 +861,62 @@ namespace CatchCapture.Utilities
                     // [Fix] 캡처를 먼저 수행하고, 완료 후 툴바 표시
                     if (screenCapture == null)
                     {
+                        var token = _captureCts.Token;
+                        var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+                        BeginExcludeFromCapture(hwnd);
+
                         // 오버레이 모드: 백그라운드 캡처
                         _ = Task.Run(() =>
                         {
-                            var hwnd = IntPtr.Zero;
-                            Dispatcher.Invoke(() => hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle);
-                            
-                            ScreenCaptureUtility.SetWindowDisplayAffinity(hwnd, ScreenCaptureUtility.WDA_EXCLUDEFROMCAPTURE);
-                            
                             try
                             {
-                                System.Threading.Thread.Sleep(50); // UI 업데이트 대기
+                                if (token.IsCancellationRequested) return;
+                                Thread.Sleep(40); // UI 업데이트 대기
+                                if (token.IsCancellationRequested) return;
+
                                 var fullScreen = ScreenCaptureUtility.CaptureScreen();
-                                
-                                if (fullScreen != null)
+                                if (fullScreen != null && !token.IsCancellationRequested)
                                 {
-                                    fullScreen.Freeze();
-                                    
-                                    Dispatcher.Invoke(() =>
+                                    if (fullScreen.CanFreeze) fullScreen.Freeze();
+
+                                    Dispatcher.BeginInvoke(() =>
                                     {
+                                        if (_isClosing || disposed || token.IsCancellationRequested) return;
+
                                         screenCapture = fullScreen;
                                         screenImage.Source = screenCapture;
                                         screenImage.Visibility = Visibility.Visible;
-                                        
+
                                         CreateFrozenImage(pxWidth, pxHeight, globalX, globalY);
-                                        
+
                                         // 캡처 완료 후 툴바 표시 및 선택 영역 복원
                                         ShowEditToolbar();
                                         if (selectionOverlay != null)
                                         {
                                             selectionOverlay.SetRect(currentSelectionRect);
                                             selectionOverlay.SetVisibility(Visibility.Visible);
+                                            selectionOverlay.SetOverlayVisibility(Visibility.Visible);
                                         }
                                     });
                                 }
                             }
+                            catch { }
                             finally
                             {
-                                ScreenCaptureUtility.SetWindowDisplayAffinity(hwnd, ScreenCaptureUtility.WDA_NONE);
+                                if (!Dispatcher.HasShutdownStarted)
+                                {
+                                    Dispatcher.BeginInvoke(() => EndExcludeFromCapture(hwnd));
+                                }
                             }
-                        });
+                        }, token);
                     }
                     else
                     {
                         // 정지 캡처 모드: 이미 이미지가 있음 - 바로 툴바 표시
-                        ShowEditToolbar();
+                        if (screenImage.Source == null) screenImage.Source = screenCapture;
                         screenImage.Visibility = Visibility.Visible;
                         CreateFrozenImage(pxWidth, pxHeight, globalX, globalY);
+                        ShowEditToolbar();
                     }
                 }
                 else
@@ -840,48 +924,57 @@ namespace CatchCapture.Utilities
                     // 즉시편집 모드가 아닐 때도 비동기 처리 (부드러운 전환)
                     if (screenCapture == null)
                     {
+                        var token = _captureCts.Token;
                         var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
-                        
+                        this.UpdateLayout(); // UI 상태 강제 갱신
+                        BeginExcludeFromCapture(hwnd);
+
                         // 백그라운드에서 캡처 후 창 닫기
                         _ = Task.Run(() =>
                         {
-                            Dispatcher.Invoke(() => {
-                                this.UpdateLayout(); // UI 상태 강제 갱신
-                            });
-
-                            ScreenCaptureUtility.SetWindowDisplayAffinity(hwnd, ScreenCaptureUtility.WDA_EXCLUDEFROMCAPTURE);
-                            
                             try
                             {
-                                System.Threading.Thread.Sleep(50); // UI 업데이트 대기 시간 확보 (빨간 선 제거 반영)
+                                if (token.IsCancellationRequested) return;
+                                Thread.Sleep(40); // UI 업데이트 대기 시간 확보 (빨간 선 제거 반영)
+                                if (token.IsCancellationRequested) return;
+
                                 var fullScreen = ScreenCaptureUtility.CaptureScreen();
-                                
-                                if (fullScreen != null)
+
+                                Dispatcher.BeginInvoke(() =>
                                 {
-                                    fullScreen.Freeze();
-                                    
-                                    Dispatcher.Invoke(() =>
+                                    EndExcludeFromCapture(hwnd);
+                                    if (_isClosing || disposed || token.IsCancellationRequested) return;
+
+                                    if (fullScreen != null)
                                     {
+                                        if (fullScreen.CanFreeze) fullScreen.Freeze();
                                         screenCapture = fullScreen;
                                         CreateFrozenImage(pxWidth, pxHeight, globalX, globalY);
-                                        DialogResult = true;
-                                        Close();
-                                    });
-                                }
-                                else
-                                {
-                                    Dispatcher.Invoke(() =>
+                                        try { DialogResult = true; } catch { }
+                                    }
+                                    else
                                     {
-                                        DialogResult = false;
-                                        Close();
+                                        try { DialogResult = false; } catch { }
+                                    }
+                                    Close();
+                                });
+                            }
+                            catch
+                            {
+                                if (!Dispatcher.HasShutdownStarted)
+                                {
+                                    Dispatcher.BeginInvoke(() =>
+                                    {
+                                        EndExcludeFromCapture(hwnd);
+                                        if (!_isClosing && !disposed)
+                                        {
+                                            try { DialogResult = false; } catch { }
+                                            Close();
+                                        }
                                     });
                                 }
                             }
-                            finally
-                            {
-                                ScreenCaptureUtility.SetWindowDisplayAffinity(hwnd, ScreenCaptureUtility.WDA_NONE);
-                            }
-                        });
+                        }, token);
                     }
                     else
                     {
@@ -912,28 +1005,23 @@ namespace CatchCapture.Utilities
             {
                 if (screenCapture != null && pxWidth > 0 && pxHeight > 0)
                 {
-                    int relX = globalX - (int)Math.Round(vLeft);
-                    int relY = globalY - (int)Math.Round(vTop);
+                    var cropRect = DisplayCoordinateHelper.PhysicalRectToBitmapRect(
+                        new Int32Rect(globalX, globalY, pxWidth, pxHeight),
+                        screenCapture.PixelWidth,
+                        screenCapture.PixelHeight);
 
-                    // 경계 체크
-                    relX = Math.Max(0, Math.Min(relX, screenCapture.PixelWidth - 1));
-                    relY = Math.Max(0, Math.Min(relY, screenCapture.PixelHeight - 1));
-                    int cw = Math.Max(0, Math.Min(pxWidth, screenCapture.PixelWidth - relX));
-                    int ch = Math.Max(0, Math.Min(pxHeight, screenCapture.PixelHeight - relY));
-
-                    if (cw > 0 && ch > 0)
+                    if (cropRect.Width > 0 && cropRect.Height > 0)
                     {
-                        var cropRect = new Int32Rect(relX, relY, cw, ch);
                         var tempCrop = new CroppedBitmap(screenCapture, cropRect);
                         
                         var visual = new DrawingVisual();
                         using (var ctx = visual.RenderOpen())
                         {
-                            ctx.DrawImage(tempCrop, new Rect(0, 0, cw, ch));
+                            ctx.DrawImage(tempCrop, new Rect(0, 0, cropRect.Width, cropRect.Height));
                         }
                         
                         var dpi = VisualTreeHelper.GetDpi(this);
-                        var rtb = new RenderTargetBitmap(cw, ch, dpi.PixelsPerDip * 96, dpi.PixelsPerDip * 96, PixelFormats.Pbgra32);
+                        var rtb = new RenderTargetBitmap(cropRect.Width, cropRect.Height, dpi.PixelsPerDip * 96, dpi.PixelsPerDip * 96, PixelFormats.Pbgra32);
                         rtb.Render(visual);
                         rtb.Freeze();
 
@@ -1054,14 +1142,16 @@ namespace CatchCapture.Utilities
             try
             {
                 // 배경 이미지가 있을 때만 돋보기 표시
-                if (screenCapture != null)
+                var magSource = screenCapture ?? _magnifierCapture;
+                if (magSource != null)
                 {
                     // 돋보기 표시
                     magnifierBorder.Visibility = Visibility.Visible;
 
-                    var dpi = VisualTreeHelper.GetDpi(this);
-                    int centerX = (int)(mousePos.X * dpi.DpiScaleX);
-                    int centerY = (int)(mousePos.Y * dpi.DpiScaleY);
+                    var vBoundsPx = DisplayCoordinateHelper.GetPhysicalVirtualScreen();
+                    var pxPt = canvas.PointToScreen(mousePos);
+                    int centerX = (int)Math.Round(pxPt.X) - vBoundsPx.X;
+                    int centerY = (int)Math.Round(pxPt.Y) - vBoundsPx.Y;
 
                     // 1. Update Zoomed Image (If Magnifier Enabled)
                     if (showMagnifier && magnifierImage != null)
@@ -1069,14 +1159,14 @@ namespace CatchCapture.Utilities
                         int cropSize = (int)(MagnifierSize / MagnificationFactor);
                         int halfCrop = cropSize / 2;
 
-                        int cropX = Math.Max(0, Math.Min(centerX - halfCrop, screenCapture.PixelWidth - cropSize));
-                        int cropY = Math.Max(0, Math.Min(centerY - halfCrop, screenCapture.PixelHeight - cropSize));
-                        int cropW = Math.Min(cropSize, screenCapture.PixelWidth - cropX);
-                        int cropH = Math.Min(cropSize, screenCapture.PixelHeight - cropY);
+                        int cropX = Math.Max(0, Math.Min(centerX - halfCrop, magSource.PixelWidth - cropSize));
+                        int cropY = Math.Max(0, Math.Min(centerY - halfCrop, magSource.PixelHeight - cropSize));
+                        int cropW = Math.Min(cropSize, magSource.PixelWidth - cropX);
+                        int cropH = Math.Min(cropSize, magSource.PixelHeight - cropY);
 
                         if (cropW > 0 && cropH > 0)
                         {
-                            var croppedBitmap = new CroppedBitmap(screenCapture, new Int32Rect(cropX, cropY, cropW, cropH));
+                            var croppedBitmap = new CroppedBitmap(magSource, new Int32Rect(cropX, cropY, cropW, cropH));
                             magnifierImage.Source = croppedBitmap;
                         }
                     }
@@ -1084,13 +1174,13 @@ namespace CatchCapture.Utilities
                     // 2. Extract Color at Cursor (If Palette Enabled)
                     if (showColorPalette)
                     {
-                        if (centerX >= 0 && centerY >= 0 && centerX < screenCapture.PixelWidth && centerY < screenCapture.PixelHeight)
+                        if (centerX >= 0 && centerY >= 0 && centerX < magSource.PixelWidth && centerY < magSource.PixelHeight)
                         {
                             byte[] pixels = new byte[4]; 
                             var rect = new Int32Rect(centerX, centerY, 1, 1);
                             try 
                             {
-                                screenCapture.CopyPixels(rect, pixels, 4, 0);
+                                magSource.CopyPixels(rect, pixels, 4, 0);
                                 lastHoverColor = Color.FromRgb(pixels[2], pixels[1], pixels[0]);
                                 
                                 if (colorPreviewRect != null) 
@@ -1147,11 +1237,11 @@ namespace CatchCapture.Utilities
                     crosshairHorizontal.Visibility = Visibility.Visible;
                     crosshairVertical.Visibility = Visibility.Visible;
                     
-                    crosshairHorizontal.X1 = vLeft; crosshairHorizontal.X2 = vLeft + vWidth;
+                    crosshairHorizontal.X1 = 0; crosshairHorizontal.X2 = vWidth;
                     crosshairHorizontal.Y1 = mousePos.Y; crosshairHorizontal.Y2 = mousePos.Y;
                     
                     crosshairVertical.X1 = mousePos.X; crosshairVertical.X2 = mousePos.X;
-                    crosshairVertical.Y1 = vTop; crosshairVertical.Y2 = vTop + vHeight;
+                    crosshairVertical.Y1 = 0; crosshairVertical.Y2 = vHeight;
                 }
             }
             catch
@@ -1256,7 +1346,7 @@ namespace CatchCapture.Utilities
 
         protected override void OnClosed(EventArgs e)
         {
-            // 창이 닫힐 때 리소스 정리
+            _isClosing = true;
             CleanupResources();
             try { LocalizationManager.LanguageChanged -= OnLanguageChanged; } catch { }
             base.OnClosed(e);
@@ -1265,18 +1355,50 @@ namespace CatchCapture.Utilities
         private void CleanupResources()
         {
             if (disposed) return;
+            disposed = true;
+            _isClosing = true;
 
             try
             {
-                // 메모리 정리 타이머 정지
+                try { _captureCts.Cancel(); } catch { }
+                try { _captureCts.Dispose(); } catch { }
+
+                // 타이머 정지
                 if (memoryCleanupTimer != null)
                 {
                     memoryCleanupTimer.Stop();
                     memoryCleanupTimer = null;
                 }
+                if (_drawHintTimer != null)
+                {
+                    _drawHintTimer.Stop();
+                    _drawHintTimer = null;
+                }
 
-                // 이벤트 핸들러 해제
-                // CompositionTarget.Rendering -= CompositionTarget_Rendering; // 제거됨
+                // 이벤트 핸들러 해제 (GC 루트 및 시각 트리 참조 즉시 끊기)
+                MouseLeftButtonDown -= SnippingWindow_MouseLeftButtonDown;
+                MouseMove -= SnippingWindow_MouseMove;
+                MouseLeftButtonUp -= SnippingWindow_MouseLeftButtonUp;
+                KeyDown -= SnippingWindow_KeyDown;
+                PreviewKeyDown -= SnippingWindow_PreviewKeyDown;
+                Deactivated -= SnippingWindow_Deactivated;
+                LostMouseCapture -= SnippingWindow_LostMouseCapture;
+                Activated -= SnippingWindow_Activated;
+
+                if (_drawingCanvas != null)
+                {
+                    _drawingCanvas.MouseMove -= EditCanvas_MouseMove;
+                    _drawingCanvas.Children.Clear();
+                }
+
+                if (_editorManager != null)
+                {
+                    _editorManager.EdgePropertiesChanged -= UpdateEdgeLinePreview;
+                    if (_mosaicRequiredHandler != null) _editorManager.MosaicRequired -= _mosaicRequiredHandler;
+                    _editorManager.ElementAdded -= OnElementAdded;
+                    if (_actionOccurredHandler != null) _editorManager.ActionOccurred -= _actionOccurredHandler;
+                }
+
                 selectionOverlay?.Dispose();
                 
                 // 마우스 캡처 해제
@@ -1285,16 +1407,21 @@ namespace CatchCapture.Utilities
                     Mouse.Capture(null);
                 }
 
-                // 스톱워치 정지
-                // moveStopwatch?.Stop();
+                // 대용량 비트맵 및 UI 요소 참조 해제 (UI 스레드 블로킹 GC.Collect 호출 제거)
+                if (screenImage != null) screenImage.Source = null;
+                if (magnifierImage != null) magnifierImage.Source = null;
+                if (_edgePreviewImage != null) _edgePreviewImage.Source = null;
+                screenCapture = null;
+                _magnifierCapture = null;
+                _originalCroppedImage = null;
+                if (IsCancelled) SelectedFrozenImage = null;
 
-                // 캐시 모드 해제로 GPU 메모리 정리
-                /* Removed overlayPath and selectionRectangle cleanup as they are handled by selectionOverlay.Dispose() */
-
-                // 강제 가비지 컬렉션 (메모리 누수 방지)
-                GC.Collect();
-                GC.WaitForPendingFinalizers();
-                GC.Collect();
+                drawnElements.Clear();
+                undoStack.Clear();
+                redoStack.Clear();
+                resizeHandles.Clear();
+                objectResizeHandles.Clear();
+                canvas.Children.Clear();
             }
             catch { /* 정리 중 오류 무시 */ }
         }
@@ -1389,8 +1516,18 @@ namespace CatchCapture.Utilities
 
         private void ShowEditToolbar()
         {
+            if (_isClosing || disposed) return;
+
             // 선택 모드 종료
             isSelecting = false;
+
+            // 배경 이미지가 준비되어 있다면 캔버스 배경 Image 컨트롤에도 보장
+            if (screenCapture != null && screenImage.Source == null)
+            {
+                screenImage.Source = screenCapture;
+                screenImage.Visibility = Visibility.Visible;
+            }
+            selectionOverlay?.SetOverlayVisibility(Visibility.Visible);
             
             // 마우스 이벤트 핸들러 해제
             MouseMove -= SnippingWindow_MouseMove;
@@ -1421,21 +1558,16 @@ namespace CatchCapture.Utilities
             var (isVertical, tLeft, tTop) = CalculateToolbarPosition();
             isVerticalToolbarLayout = isVertical;
             
-            // [수정] 편집 툴바 컨테이너 (둥근 모서리 Border)
+            // [수정] 편집 툴바 컨테이너 (AllowsTransparency 창에서 DropShadowEffect는 D3D 표면 유실 및 종료 지연을 유발하므로 테두리로 대체)
             toolbarContainer = new Border
             {
                 CornerRadius = new CornerRadius(8),
                 Padding = new Thickness(5),
-                Cursor = Cursors.Arrow, // [추가] 툴바에서는 기본 마우스 커서 사용
-                Effect = new System.Windows.Media.Effects.DropShadowEffect
-                {
-                    Color = Colors.Black,
-                    BlurRadius = 10,
-                    ShadowDepth = 2,
-                    Opacity = 0.15
-                }
+                BorderThickness = new Thickness(1),
+                Cursor = Cursors.Arrow
             };
             toolbarContainer.SetResourceReference(Border.BackgroundProperty, "ThemePanelBackground");
+            toolbarContainer.SetResourceReference(Border.BorderBrushProperty, "ThemeBorder");
             toolbarContainer.SetResourceReference(TextElement.ForegroundProperty, "ThemeForeground");
             Panel.SetZIndex(toolbarContainer, 5000); // 최상단 유지
 
@@ -1568,7 +1700,7 @@ namespace CatchCapture.Utilities
                 Width = 18,
                 Height = 18,
                 Margin = new Thickness(0, 1, 0, 1),
-                Source = new BitmapImage(new Uri("pack://application:,,,/icons/area_capture.png", UriKind.Absolute))
+                Source = GetCachedIcon("area_capture.png")
             };
             
             var cancelLabel = new TextBlock
@@ -1909,7 +2041,7 @@ namespace CatchCapture.Utilities
                     Width = 18,  // 요청하신 18 크기
                     Height = 18,
                     Margin = new Thickness(0, 1, 0, 1),
-                    Source = new BitmapImage(new Uri($"pack://application:,,,/icons/{iconPath}", UriKind.Absolute))
+                    Source = GetCachedIcon(iconPath)
                 };
                 stackPanel.Children.Add(icon);
             }
@@ -2038,7 +2170,7 @@ namespace CatchCapture.Utilities
                     Width = 18,
                     Height = 18,
                     Margin = new Thickness(0, 1, 0, 1),
-                    Source = new BitmapImage(new Uri($"pack://application:,,,/icons/{iconPath}", UriKind.Absolute))
+                    Source = GetCachedIcon(iconPath)
                 };
                 stackPanel.Children.Add(icon);
             }
@@ -2167,9 +2299,11 @@ namespace CatchCapture.Utilities
 
             // 기존 이벤트 제거
             canvas.MouseLeftButtonDown -= Canvas_DrawMouseDown;
+            canvas.MouseRightButtonDown -= Canvas_DrawMouseDown;
             canvas.MouseLeftButtonDown -= Canvas_SelectMouseDown;
             canvas.MouseMove -= Canvas_DrawMouseMove;
             canvas.MouseLeftButtonUp -= Canvas_DrawMouseUp;
+            canvas.MouseRightButtonUp -= Canvas_DrawMouseUp;
 
             // 선택용 이벤트 등록
             canvas.MouseLeftButtonDown += Canvas_SelectMouseDown;
@@ -2364,23 +2498,14 @@ namespace CatchCapture.Utilities
                 
                 if (screenCapture != null && !currentSelectionRect.IsEmpty)
                 {
-                    double selectionLeft = currentSelectionRect.Left;
-                    double selectionTop = currentSelectionRect.Top;
-                    double selectionWidth = currentSelectionRect.Width;
-                    double selectionHeight = currentSelectionRect.Height;
-                    
-                    // 선택 영역만 크롭
-                    var croppedBitmap = new CroppedBitmap(
-                        screenCapture,
-                        new Int32Rect(
-                            (int)selectionLeft,
-                            (int)selectionTop,
-                            (int)selectionWidth,
-                            (int)selectionHeight
-                        )
-                    );
-                    
-                    imageToOcr = croppedBitmap;
+                    var cropRect = SelectedArea.Width > 0 && SelectedArea.Height > 0
+                        ? DisplayCoordinateHelper.PhysicalRectToBitmapRect(SelectedArea, screenCapture.PixelWidth, screenCapture.PixelHeight)
+                        : DisplayCoordinateHelper.DipRectToBitmapRect(this, currentSelectionRect, screenCapture.PixelWidth, screenCapture.PixelHeight);
+
+                    if (cropRect.Width > 0 && cropRect.Height > 0)
+                    {
+                        imageToOcr = new CroppedBitmap(screenCapture, cropRect);
+                    }
                 }
                 
                 if (imageToOcr == null)
@@ -2440,19 +2565,10 @@ namespace CatchCapture.Utilities
                 BitmapSource? imageToSearch = SelectedFrozenImage;
                 if (imageToSearch == null && screenCapture != null && SelectedArea.Width > 0 && SelectedArea.Height > 0)
                 {
-                    // 폴백: 전체 스크린샷에서 선택 영역 크롭 (가상 스크린 좌표 보정)
-                    var relX = SelectedArea.X - (int)Math.Round(vLeft);
-                    var relY = SelectedArea.Y - (int)Math.Round(vTop);
-
-                    // 경계 체크
-                    relX = Math.Max(0, Math.Min(relX, screenCapture.PixelWidth - 1));
-                    relY = Math.Max(0, Math.Min(relY, screenCapture.PixelHeight - 1));
-                    int cw = Math.Max(0, Math.Min(SelectedArea.Width, screenCapture.PixelWidth - relX));
-                    int ch = Math.Max(0, Math.Min(SelectedArea.Height, screenCapture.PixelHeight - relY));
-
-                    if (cw > 0 && ch > 0)
+                    var cropRect = DisplayCoordinateHelper.PhysicalRectToBitmapRect(SelectedArea, screenCapture.PixelWidth, screenCapture.PixelHeight);
+                    if (cropRect.Width > 0 && cropRect.Height > 0)
                     {
-                        imageToSearch = new CroppedBitmap(screenCapture, new Int32Rect(relX, relY, cw, ch));
+                        imageToSearch = new CroppedBitmap(screenCapture, cropRect);
                     }
                 }
 
@@ -2492,15 +2608,10 @@ namespace CatchCapture.Utilities
                 BitmapSource? imageToUpload = SelectedFrozenImage;
                 if (imageToUpload == null && screenCapture != null && SelectedArea.Width > 0 && SelectedArea.Height > 0)
                 {
-                    var relX = SelectedArea.X - (int)Math.Round(vLeft);
-                    var relY = SelectedArea.Y - (int)Math.Round(vTop);
-                    relX = Math.Max(0, Math.Min(relX, screenCapture.PixelWidth - 1));
-                    relY = Math.Max(0, Math.Min(relY, screenCapture.PixelHeight - 1));
-                    int cw = Math.Max(0, Math.Min(SelectedArea.Width, screenCapture.PixelWidth - relX));
-                    int ch = Math.Max(0, Math.Min(SelectedArea.Height, screenCapture.PixelHeight - relY));
-                    if (cw > 0 && ch > 0)
+                    var cropRect = DisplayCoordinateHelper.PhysicalRectToBitmapRect(SelectedArea, screenCapture.PixelWidth, screenCapture.PixelHeight);
+                    if (cropRect.Width > 0 && cropRect.Height > 0)
                     {
-                        imageToUpload = new CroppedBitmap(screenCapture, new Int32Rect(relX, relY, cw, ch));
+                        imageToUpload = new CroppedBitmap(screenCapture, cropRect);
                     }
                 }
 
@@ -3286,29 +3397,31 @@ namespace CatchCapture.Utilities
             
             // DPI 스케일 계산
             var dpi = VisualTreeHelper.GetDpi(this);
-            int pixelWidth = (int)Math.Round(selectionWidth * dpi.DpiScaleX);
-            int pixelHeight = (int)Math.Round(selectionHeight * dpi.DpiScaleY);
+            int pixelWidth = Math.Max(1, (int)Math.Round(selectionWidth * dpi.DpiScaleX));
+            int pixelHeight = Math.Max(1, (int)Math.Round(selectionHeight * dpi.DpiScaleY));
             
-            // 선택 영역만 렌더링
+            // 선택 영역만 렌더링 (DPI를 일치시켜 DIP 좌표계와 픽셀 크기를 정확히 매핑)
             var renderBitmap = new RenderTargetBitmap(
                 pixelWidth,
                 pixelHeight,
-                96, 96,
+                dpi.DpiScaleX * 96,
+                dpi.DpiScaleY * 96,
                 PixelFormats.Pbgra32);
             
             // 선택 영역으로 이동한 DrawingVisual 생성
             var drawingVisual = new DrawingVisual();
             using (var drawingContext = drawingVisual.RenderOpen())
             {
-                // 배경 이미지 그리기 (선택 영역만)
-                // 배경 이미지 그리기 (선택 영역만)
+                // 배경 이미지 그리기 (선택 영역만 - 물리 픽셀 비율로 크롭)
                 if (screenCapture != null)
                 {
-                    // [Fix] 좌표 및 크기 정수 변환 시 반올림/Clamping 적용하여 범위 오류 방지
-                    int cropX = (int)selectionLeft; 
-                    int cropY = (int)selectionTop;
-                    int cropW = (int)selectionWidth;
-                    int cropH = (int)selectionHeight;
+                    double scaleX = vWidth > 0 ? (double)screenCapture.PixelWidth / vWidth : dpi.DpiScaleX;
+                    double scaleY = vHeight > 0 ? (double)screenCapture.PixelHeight / vHeight : dpi.DpiScaleY;
+
+                    int cropX = (int)Math.Round(selectionLeft * scaleX);
+                    int cropY = (int)Math.Round(selectionTop * scaleY);
+                    int cropW = (int)Math.Round(selectionWidth * scaleX);
+                    int cropH = (int)Math.Round(selectionHeight * scaleY);
                     
                     // 좌표 보정 (음수 방지)
                     if (cropX < 0) { cropW += cropX; cropX = 0; }
@@ -3770,45 +3883,42 @@ namespace CatchCapture.Utilities
         private void ApplyMosaic(Rect rect)
         {
             if (screenCapture == null) return;
+            if (rect.Width <= 0 || rect.Height <= 0) return;
 
-            // 좌표 보정
-            int x = (int)rect.X;
-            int y = (int)rect.Y;
-            int w = (int)rect.Width;
-            int h = (int)rect.Height;
+            double scaleX = vWidth > 0 ? (double)screenCapture.PixelWidth / vWidth : 1.0;
+            double scaleY = vHeight > 0 ? (double)screenCapture.PixelHeight / vHeight : 1.0;
 
-            if (w <= 0 || h <= 0) return;
+            int pxX = (int)Math.Round(rect.X * scaleX);
+            int pxY = (int)Math.Round(rect.Y * scaleY);
+            int pxW = (int)Math.Round(rect.Width * scaleX);
+            int pxH = (int)Math.Round(rect.Height * scaleY);
 
-            // 원본 이미지 범위 체크
-            if (x < 0) x = 0;
-            if (y < 0) y = 0;
-            if (x + w > screenCapture.PixelWidth) w = screenCapture.PixelWidth - x;
-            if (y + h > screenCapture.PixelHeight) h = screenCapture.PixelHeight - y;
+            if (pxX < 0) { pxW += pxX; pxX = 0; }
+            if (pxY < 0) { pxH += pxY; pxY = 0; }
+            if (pxX >= screenCapture.PixelWidth || pxY >= screenCapture.PixelHeight) return;
+            if (pxX + pxW > screenCapture.PixelWidth) pxW = screenCapture.PixelWidth - pxX;
+            if (pxY + pxH > screenCapture.PixelHeight) pxH = screenCapture.PixelHeight - pxY;
+            if (pxW <= 0 || pxH <= 0) return;
 
             try
             {
-                // 1. 해당 영역 크롭
-                var cropped = new CroppedBitmap(screenCapture, new Int32Rect(x, y, w, h));
+                // 1. 물리 픽셀 영역 크롭
+                var cropped = new CroppedBitmap(screenCapture, new Int32Rect(pxX, pxY, pxW, pxH));
 
                 // 2. 축소 (모자이크 강도만큼)
-                // 강도가 클수록 이미지가 작아졌다가 늘어나면서 픽셀이 커짐
                 double scale = 1.0 / Math.Max(1, _editorManager.MosaicIntensity);
-                
                 var scaleTransform = new ScaleTransform(scale, scale);
                 var transformed = new TransformedBitmap(cropped, scaleTransform);
 
-                // 3. Image 컨트롤 생성
-                // [중요] 소스는 '축소된 이미지'를 사용하고, 크기는 '원본 영역 크기'로 설정
+                // 3. Image 컨트롤 생성 (배치 크기와 위치는 DIP 기준 유지)
                 var mosaicImage = new Image
                 {
                     Source = transformed, 
-                    Width = w,
-                    Height = h,
+                    Width = rect.Width,
+                    Height = rect.Height,
                     Stretch = Stretch.Fill
                 };
                 
-                // 4. 픽셀화 효과 적용 (NearestNeighbor: 인접 픽셀 반복)
-                // 블러 모드일 때는 보간법을 Linear로 설정하여 부드럽게 뭉개지도록 함
                 if (_editorManager.UseBlur)
                 {
                     RenderOptions.SetBitmapScalingMode(mosaicImage, BitmapScalingMode.Linear);
@@ -3818,8 +3928,8 @@ namespace CatchCapture.Utilities
                     RenderOptions.SetBitmapScalingMode(mosaicImage, BitmapScalingMode.NearestNeighbor);
                 }
 
-                Canvas.SetLeft(mosaicImage, x);
-                Canvas.SetTop(mosaicImage, y);
+                Canvas.SetLeft(mosaicImage, rect.X);
+                Canvas.SetTop(mosaicImage, rect.Y);
                 
                 (_drawingCanvas ?? canvas).Children.Add(mosaicImage);
                 drawnElements.Add(mosaicImage);
@@ -4104,33 +4214,22 @@ namespace CatchCapture.Utilities
                 if (top + vtHeight > canvasHeight - 10) top = canvasHeight - vtHeight - 10;
                 if (top < 10) top = 10;
 
-                string position = "";
                 double finalLeft = 0;
                 
                 if (canFitRight)
                 {
-                    position = "VERTICAL RIGHT (Tall Selection)";
                     finalLeft = sLeft + sWidth + 10;
                 }
                 else if (canFitLeft)
                 {
-                    position = "VERTICAL LEFT (Tall Selection)";
                     finalLeft = sLeft - vtWidth - 10;
                 }
                 else
                 {
-                    position = "VERTICAL INSIDE (Tall Selection)";
                     finalLeft = sLeft + sWidth - vtWidth - 15;
                     if (finalLeft < sLeft) finalLeft = sLeft + 5;
                 }
 
-                try
-                {
-                    string logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "CatchCapture_Toolbar_Debug.txt");
-                    System.IO.File.AppendAllText(logPath, $"  Mode: {position} at ({finalLeft:F1}, {top:F1})\n\n");
-                }
-                catch { }
-                
                 return (true, finalLeft, top);
             }
 
@@ -4144,13 +4243,6 @@ namespace CatchCapture.Utilities
                 
                 double finalTop = sTop + sHeight + 12; // 가로형 팔레트로 변경되어 다시 12px로 조정
                 
-                try
-                {
-                    string logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "CatchCapture_Toolbar_Debug.txt");
-                    System.IO.File.AppendAllText(logPath, $"  Mode: HORIZONTAL BOTTOM at ({left:F1}, {finalTop:F1})\n\n");
-                }
-                catch { }
-                
                 return (false, left, finalTop);
             }
             else if (canFitTop)
@@ -4159,13 +4251,6 @@ namespace CatchCapture.Utilities
                 double left = sLeft;
                 if (left + hWidth > canvasWidth - 10) left = canvasWidth - hWidth - 10;
                 if (left < 10) left = 10;
-                
-                try
-                {
-                    string logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "CatchCapture_Toolbar_Debug.txt");
-                    System.IO.File.AppendAllText(logPath, $"  Mode: HORIZONTAL TOP at ({left:F1}, {sTop - hHeight - 15:F1})\n\n");
-                }
-                catch { }
                 
                 return (false, left, sTop - hHeight - 15);
             }
@@ -4183,33 +4268,22 @@ namespace CatchCapture.Utilities
                 if (top + vtHeight > canvasHeight - 10) top = canvasHeight - vtHeight - 10;
                 if (top < 10) top = 10;
 
-                string position = "";
                 double finalLeft = 0;
                 
                 if (canFitRight)
                 {
-                    position = "VERTICAL RIGHT";
                     finalLeft = sLeft + sWidth + 10;
                 }
                 else if (canFitLeft)
                 {
-                    position = "VERTICAL LEFT";
                     finalLeft = sLeft - vtWidth - 10;
                 }
                 else
                 {
-                    position = "VERTICAL INSIDE";
                     finalLeft = sLeft + sWidth - vtWidth - 15;
                     if (finalLeft < sLeft) finalLeft = sLeft + 5;
                 }
 
-                try
-                {
-                    string logPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "CatchCapture_Toolbar_Debug.txt");
-                    System.IO.File.AppendAllText(logPath, $"  Mode: {position} at ({finalLeft:F1}, {top:F1})\n\n");
-                }
-                catch { }
-                
                 return (true, finalLeft, top);
             }
         }
@@ -4638,14 +4712,9 @@ namespace CatchCapture.Utilities
                 if (SelectedFrozenImage != null)
                 {
                     var settings = Settings.Load();
-                    if (settings.IsNoteLockEnabled && !string.IsNullOrEmpty(settings.NotePassword) && !App.IsNoteAuthenticated)
+                    if (!NoteLockCheckWindow.EnsureUnlocked(settings, this))
                     {
-                        var lockWin = new NoteLockCheckWindow(settings.NotePassword, settings.NotePasswordHint);
-                        lockWin.Owner = this;
-                        if (lockWin.ShowDialog() != true)
-                        {
-                            return;
-                        }
+                        return;
                     }
 
                     // 스니핑 창을 먼저 닫고 MainWindow에서 노트 입력창을 열도록 플래그 설정

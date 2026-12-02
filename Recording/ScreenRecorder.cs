@@ -166,11 +166,9 @@ namespace CatchCapture.Recording
                 Math.Max(captureArea.Height - (borderThickness * 2), 1)
             );
             
-            // 캡처 크기 저장 (FFmpeg 입력용 - 짝수로 보정)
-            _captureWidth = (int)_captureArea.Width;
-            _captureHeight = (int)_captureArea.Height;
-            if (_captureWidth % 2 != 0) _captureWidth--;
-            if (_captureHeight % 2 != 0) _captureHeight--;
+            // 캡처 크기 저장 (FFmpeg 입력용 - 최소 2px 이상의 짝수로 보정)
+            _captureWidth = Math.Max(2, ((int)_captureArea.Width / 2) * 2);
+            _captureHeight = Math.Max(2, ((int)_captureArea.Height / 2) * 2);
             
             _isRecording = true;
             _isPaused = false;
@@ -262,27 +260,29 @@ namespace CatchCapture.Recording
                 _ => "23"
             };
             
-            // FFmpeg 명령어 준비 (stdin에서 rawvideo 입력 받음)
             string fpsStr = _settings.FrameRate.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            string arguments = $"-y -f rawvideo -pixel_format bgr24 -video_size {_captureWidth}x{_captureHeight} " +
-                               $"-framerate {fpsStr} -i pipe:0 " +
-                               $"-c:v libx264 -preset ultrafast -tune zerolatency -crf {crfValue} " +
-                               $"-pix_fmt yuvj420p -x264-params fullrange=on " +
-                               $"-movflags +faststart \"{_tempVideoPath}\"";
-            
-            Debug.WriteLine($"[FFmpeg RealTime] Starting: {arguments}");
-            
             var startInfo = new ProcessStartInfo
             {
                 FileName = ffmpegPath,
-                Arguments = arguments,
                 UseShellExecute = false,
                 RedirectStandardInput = true,
-                RedirectStandardOutput = true,
+                RedirectStandardOutput = false,
                 RedirectStandardError = true,
                 CreateNoWindow = true,
                 WorkingDirectory = Path.GetTempPath()
             };
+            foreach (var arg in new[]
+            {
+                "-y", "-f", "rawvideo", "-pixel_format", "bgr24",
+                "-video_size", $"{_captureWidth}x{_captureHeight}",
+                "-framerate", fpsStr, "-i", "pipe:0",
+                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", crfValue,
+                "-pix_fmt", "yuvj420p", "-x264-params", "fullrange=on",
+                "-movflags", "+faststart", _tempVideoPath
+            })
+            {
+                startInfo.ArgumentList.Add(arg);
+            }
             
             _ffmpegProcess = Process.Start(startInfo);
             if (_ffmpegProcess == null)
@@ -348,6 +348,8 @@ namespace CatchCapture.Recording
             }
         }
 
+        private readonly object _audioLock = new object();
+
         private void StartAudioRecording()
         {
             string tempFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CatchCapture", "temp");
@@ -371,97 +373,61 @@ namespace CatchCapture.Recording
             
             _audioCapture.DataAvailable += (s, e) =>
             {
-                if (_audioWriter != null && !_isPaused)
+                lock (_audioLock)
                 {
-                    // 볼륨 증폭 (소리가 너무 작다는 피드백 반영)
-                    // WASAPI Loopback은 기본적으로 32-bit IEEE Float 형식을 사용함
-                    if (_audioCapture.WaveFormat.Encoding == WaveFormatEncoding.IeeeFloat)
+                    if (_audioWriter == null || _isPaused || _isDisposed) return;
+
+                    // 볼륨 증폭 (WASAPI Loopback 32-bit IEEE Float)
+                    if (_audioCapture != null && _audioCapture.WaveFormat.Encoding == WaveFormatEncoding.IeeeFloat)
                     {
-                        // 7.0배 증폭 (추가 증폭)
-                        float gain = 3.0f; 
+                        float gain = 3.0f;
                         var buffer = e.Buffer;
                         int bytesRecorded = e.BytesRecorded;
-                        
-                        // 4바이트(float) 단위로 처리
-                        for (int i = 0; i < bytesRecorded; i += 4)
+
+                        for (int i = 0; i + 4 <= bytesRecorded; i += 4)
                         {
-                            // 바이트 -> float 변환
-                            float sample = BitConverter.ToSingle(buffer, i);
-                            
-                            // 증폭
-                            sample *= gain;
-                            
-                            // 클리핑 방지 (최대 볼륨 초과 시 잡음 방지)
+                            float sample = BitConverter.ToSingle(buffer, i) * gain;
                             if (sample > 1.0f) sample = 1.0f;
                             else if (sample < -1.0f) sample = -1.0f;
-                            
-                            // float -> 바이트 다시 채우기
-                            byte[] bytes = BitConverter.GetBytes(sample);
-                            buffer[i] = bytes[0];
-                            buffer[i + 1] = bytes[1];
-                            buffer[i + 2] = bytes[2];
-                            buffer[i + 3] = bytes[3];
+
+                            System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(buffer.AsSpan(i, 4), sample);
                         }
                     }
-                    
 
-                    
                     // === 싱크 보정 (묵음 구간 채우기) ===
-                    // 녹화 시작 후 지금까지 흘러간 시간만큼 오디오 데이터가 쌓여야 싱크가 맞음
-                    // WasapiLoopback은 소리가 날 때만 이벤트를 발생시키므로, 소리가 없는 구간(시작 전이나 중간)은 건너뛰어짐
-                    // -> 부족한 바이트만큼 0(묵음)으로 채워넣음
-                    
                     if (_totalAudioBytes == 0)
                     {
-                         // 첫 패킷일 경우, 시작 시간(_recordingStartTime) 기준 보정
-                         _audioStartTime = _recordingStartTime; // 녹화 시작 버튼 누른 시점
+                        _audioStartTime = _recordingStartTime;
                     }
 
-                    var elapsed = DateTime.Now - _audioStartTime;
-                    long expectedBytes = (long)(elapsed.TotalSeconds * _audioCapture.WaveFormat.AverageBytesPerSecond);
-                    long missingBytes = expectedBytes - _totalAudioBytes - e.BytesRecorded; // 이번에 쓸 것까지 고려해서 차이 계산? 
-                                                                                            // 아니, _totalAudioBytes는 '이미 쓴 것'.
-                                                                                            // expectedBytes에는 '지금 이 시점까지 있어야 할 전체 양'.
-                                                                                            // 이번 패킷(e.BytesRecorded)은 곧 쓸 거니까 빼고 빈틈 계산해야 함?
-                                                                                            // -> (현재시각 - 시작시각)에 해당하는 양이 Total이어야 함.
-                                                                                            //    현재 Total + 이번패킷 < Expected 이면 그 차이가 묵음.
-                    
-                    // 좀 더 간단히:
-                    // 현재 시점까지 기록되어야 할 총 바이트 수 = expectedBytes
-                    // 현재까지 기록된 바이트 수 = _totalAudioBytes
-                    // 이번에 들어온 바이트 수 = e.BytesRecorded
-                    // 채워야 할 묵음 = expectedBytes - (_totalAudioBytes + e.BytesRecorded)
-                    
-                    long gapBytes = expectedBytes - (_totalAudioBytes + e.BytesRecorded);
-                    
-                    // 100ms 이상 차이나면 보정 (너무 작은 갭은 무시)
-                    long thresholdBytes = (_audioCapture.WaveFormat.AverageBytesPerSecond / 10); 
-                    
-                    if (gapBytes > thresholdBytes)
+                    if (_audioCapture != null)
                     {
-                        // 갭이 너무 크면(예: 절전모드 등) 적당히 자르거나, 최대 10초까지만 채운다거나 하는 안전장가 있으면 좋지만
-                        // 일단은 그대로 채움 (정확한 싱크를 위해)
-                        
-                        // 바이트 정렬 (BlockAlign 단위)
-                        gapBytes -= (gapBytes % _audioCapture.WaveFormat.BlockAlign);
-                        
-                        if (gapBytes > 0)
+                        var elapsed = DateTime.Now - _audioStartTime;
+                        long expectedBytes = (long)(elapsed.TotalSeconds * _audioCapture.WaveFormat.AverageBytesPerSecond);
+                        long gapBytes = expectedBytes - (_totalAudioBytes + e.BytesRecorded);
+                        long thresholdBytes = (_audioCapture.WaveFormat.AverageBytesPerSecond / 10);
+
+                        if (gapBytes > thresholdBytes)
                         {
-                            // 묵음 버퍼 생성 및 쓰기
-                            // 메모리 절약을 위해 나누어 쓰기
-                            byte[] silenceBuffer = new byte[Math.Min(gapBytes, 1024 * 1024)]; // 최대 1MB 청크
-                            Array.Clear(silenceBuffer, 0, silenceBuffer.Length);
-                            
-                            while (gapBytes > 0)
+                            // 절전/지연 시 기가바이트 단위 무음 쓰기 방지 (최대 10초 제한)
+                            long maxGapBytes = _audioCapture.WaveFormat.AverageBytesPerSecond * 10L;
+                            if (gapBytes > maxGapBytes) gapBytes = maxGapBytes;
+
+                            gapBytes -= (gapBytes % _audioCapture.WaveFormat.BlockAlign);
+
+                            if (gapBytes > 0)
                             {
-                                int toMinWrite = (int)Math.Min(gapBytes, silenceBuffer.Length);
-                                _audioWriter.Write(silenceBuffer, 0, toMinWrite);
-                                _totalAudioBytes += toMinWrite;
-                                gapBytes -= toMinWrite;
+                                byte[] silenceBuffer = new byte[Math.Min(gapBytes, 1024 * 1024)];
+                                while (gapBytes > 0)
+                                {
+                                    int toMinWrite = (int)Math.Min(gapBytes, silenceBuffer.Length);
+                                    _audioWriter.Write(silenceBuffer, 0, toMinWrite);
+                                    _totalAudioBytes += toMinWrite;
+                                    gapBytes -= toMinWrite;
+                                }
                             }
                         }
                     }
-                    // === 싱크 보정 끝 ===
 
                     _audioWriter.Write(e.Buffer, 0, e.BytesRecorded);
                     _totalAudioBytes += e.BytesRecorded;
@@ -470,19 +436,21 @@ namespace CatchCapture.Recording
             
             _audioCapture.RecordingStopped += (s, e) =>
             {
-                try
+                lock (_audioLock)
                 {
-                    _audioWriter?.Flush();
-                    _audioWriter?.Dispose();
-                    _audioWriter = null;
-                    _audioCapture?.Dispose();
-                    _audioCapture = null;
-                }
-                catch { }
-                finally
-                {
-                    // 종료 완료 신호
-                    _audioStopTcs?.TrySetResult(true);
+                    try
+                    {
+                        _audioWriter?.Flush();
+                        _audioWriter?.Dispose();
+                        _audioWriter = null;
+                        _audioCapture?.Dispose();
+                        _audioCapture = null;
+                    }
+                    catch { }
+                    finally
+                    {
+                        _audioStopTcs?.TrySetResult(true);
+                    }
                 }
             };
             
@@ -494,19 +462,20 @@ namespace CatchCapture.Recording
         /// </summary>
         public void TogglePause()
         {
-            _isPaused = !_isPaused;
-            
-            if (_isPaused)
+            lock (_audioLock)
             {
-                // 일시정지 시작 시간 기록
-                _pauseStartTime = DateTime.Now;
-            }
-            else
-            {
-                // 재개 시: 멈춰있던 시간만큼 StartTime을 뒤로 미룸 (마치 멈춘 적 없는 것처럼 시간 연속성 보장)
-                TimeSpan pauseDuration = DateTime.Now - _pauseStartTime;
-                _recordingStartTime += pauseDuration;
-                _audioStartTime += pauseDuration; // 오디오 기준점도 이동
+                _isPaused = !_isPaused;
+                
+                if (_isPaused)
+                {
+                    _pauseStartTime = DateTime.Now;
+                }
+                else
+                {
+                    TimeSpan pauseDuration = DateTime.Now - _pauseStartTime;
+                    _recordingStartTime += pauseDuration;
+                    _audioStartTime += pauseDuration;
+                }
             }
         }
         
@@ -695,20 +664,24 @@ namespace CatchCapture.Recording
             // 오디오와 비디오 합성
             Debug.WriteLine($"[RealTime] Merging video and audio...");
             
-            string arguments = $"-y -i \"{videoPath}\" -i \"{_tempAudioPath}\" " +
-                              "-c:v copy -c:a aac -b:a 192k -shortest " +
-                              $"-movflags +faststart \"{outputPath}\"";
-            
             var startInfo = new ProcessStartInfo
             {
                 FileName = ffmpegPath,
-                Arguments = arguments,
                 UseShellExecute = false,
-                RedirectStandardOutput = true,
+                RedirectStandardOutput = false,
                 RedirectStandardError = true,
                 CreateNoWindow = true,
                 WorkingDirectory = Path.GetTempPath()
             };
+            foreach (var arg in new[]
+            {
+                "-y", "-i", videoPath, "-i", _tempAudioPath!,
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest",
+                "-movflags", "+faststart", outputPath
+            })
+            {
+                startInfo.ArgumentList.Add(arg);
+            }
             
             using var process = Process.Start(startInfo);
             if (process == null) throw new Exception("Failed to start FFmpeg for merging");
@@ -775,26 +748,52 @@ namespace CatchCapture.Recording
                 }
 
                 // 팔레트 생성
-                var paletteProcess = Process.Start(new ProcessStartInfo
+                var paletteStartInfo = new ProcessStartInfo
                 {
                     FileName = ffmpegPath,
-                    Arguments = $"-y -i \"{videoPath}\" -vf \"fps={fpsStr},scale={scaleStr}:-1:flags=lanczos,palettegen={paletteGenOpt}\" \"{paletteTemp}\"",
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     WorkingDirectory = Path.GetTempPath()
-                });
-                paletteProcess?.WaitForExit(30000);
+                };
+                foreach (var arg in new[]
+                {
+                    "-y", "-i", videoPath,
+                    "-vf", $"fps={fpsStr},scale={scaleStr}:-1:flags=lanczos,palettegen={paletteGenOpt}",
+                    paletteTemp
+                })
+                {
+                    paletteStartInfo.ArgumentList.Add(arg);
+                }
+                using (var paletteProcess = Process.Start(paletteStartInfo))
+                {
+                    if (paletteProcess == null) return string.Empty;
+                    await Task.Run(() => paletteProcess.WaitForExit(30000));
+                    if (!paletteProcess.HasExited || paletteProcess.ExitCode != 0) return string.Empty;
+                }
                 
                 // GIF 생성
-                var gifProcess = Process.Start(new ProcessStartInfo
+                var gifStartInfo = new ProcessStartInfo
                 {
                     FileName = ffmpegPath,
-                    Arguments = $"-y -i \"{videoPath}\" -i \"{paletteTemp}\" -lavfi \"fps={fpsStr},scale={scaleStr}:-1:flags=lanczos [x]; [x][1:v] paletteuse={paletteUseOpt}\" \"{gifPath}\"",
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     WorkingDirectory = Path.GetTempPath()
-                });
-                await Task.Run(() => gifProcess?.WaitForExit(60000));
+                };
+                foreach (var arg in new[]
+                {
+                    "-y", "-i", videoPath, "-i", paletteTemp,
+                    "-lavfi", $"fps={fpsStr},scale={scaleStr}:-1:flags=lanczos [x]; [x][1:v] paletteuse={paletteUseOpt}",
+                    gifPath
+                })
+                {
+                    gifStartInfo.ArgumentList.Add(arg);
+                }
+                using (var gifProcess = Process.Start(gifStartInfo))
+                {
+                    if (gifProcess == null) return string.Empty;
+                    await Task.Run(() => gifProcess.WaitForExit(60000));
+                    if (!gifProcess.HasExited || gifProcess.ExitCode != 0) return string.Empty;
+                }
                 
                 return File.Exists(gifPath) ? gifPath : string.Empty;
             }
@@ -817,13 +816,16 @@ namespace CatchCapture.Recording
                 var startInfo = new ProcessStartInfo
                 {
                     FileName = ffmpegPath,
-                    Arguments = $"-y -i \"{wavPath}\" -codec:a libmp3lame -qscale:a 2 \"{outputPath}\"",
                     UseShellExecute = false,
-                    RedirectStandardOutput = true,
+                    RedirectStandardOutput = false,
                     RedirectStandardError = true,
                     CreateNoWindow = true,
                     WorkingDirectory = Path.GetTempPath()
                 };
+                foreach (var arg in new[] { "-y", "-i", wavPath, "-codec:a", "libmp3lame", "-qscale:a", "2", outputPath })
+                {
+                    startInfo.ArgumentList.Add(arg);
+                }
 
                 using var process = Process.Start(startInfo);
                 if (process == null) return string.Empty;
@@ -955,18 +957,22 @@ namespace CatchCapture.Recording
                             _firstFrame = frameData;
                         }
                         
-                        // === 실시간 인코딩: 프레임 큐에 추가 (비동기 쓰기) ===
+                        // === 실시간 인코딩: 프레임 큐에 추가 (상한 제한 + A/V 싱크 유지) ===
                         if (_useRealTimeEncoding && _frameQueue != null)
                         {
-                            _frameQueue.Enqueue(frameData);
+                            // 메모리 폭주 방지 (최대 120프레임 버퍼)
+                            if (_frameQueue.Count < 120)
+                            {
+                                _frameQueue.Enqueue(frameData);
+                            }
                         }
                         else
                         {
                             // 폴백: 메모리에 프레임 저장
                             _frames.Add(frameData);
+                            _frameDelays.Add((int)frameIntervalMs);
                         }
                         
-                        _frameDelays.Add((int)frameIntervalMs);
                         _frameCount++;
                         
                         // 통계 업데이트 (5프레임마다 - UI 오버헤드 감소)
@@ -986,10 +992,29 @@ namespace CatchCapture.Recording
                                 StatsUpdated?.Invoke(this, stats);
                             });
                         }
+
+                        // 다음 프레임 시간 계산 (실시간 고정 FPS 인코딩 시 드롭된 슬롯은 직전 프레임 복제로 A/V 싱크 유지)
+                        nextFrameTicks += frameIntervalTicks;
+                        if (_useRealTimeEncoding && _frameQueue != null)
+                        {
+                            int catchUp = 0;
+                            while (_frameStopwatch.ElapsedTicks - nextFrameTicks >= frameIntervalTicks && catchUp < 3 && _frameQueue.Count < 120)
+                            {
+                                _frameQueue.Enqueue(frameData);
+                                _frameCount++;
+                                nextFrameTicks += frameIntervalTicks;
+                                catchUp++;
+                            }
+                            if (_frameStopwatch.ElapsedTicks - nextFrameTicks >= frameIntervalTicks)
+                            {
+                                nextFrameTicks = _frameStopwatch.ElapsedTicks;
+                            }
+                        }
                     }
-                    
-                    // 다음 프레임 시간 계산
-                    nextFrameTicks += frameIntervalTicks;
+                    else
+                    {
+                        nextFrameTicks += frameIntervalTicks;
+                    }
                     
                     // 고정밀 대기 (SpinWait + Sleep 조합)
                     long remainingTicks = nextFrameTicks - _frameStopwatch.ElapsedTicks;
@@ -1009,9 +1034,9 @@ namespace CatchCapture.Recording
                             Thread.SpinWait(10);
                         }
                     }
-                    else
+                    else if (!_useRealTimeEncoding)
                     {
-                        // 프레임 드롭 - 다음 타이밍으로 스킵
+                        // 비실시간 모드에서만 타이밍 스킵
                         nextFrameTicks = _frameStopwatch.ElapsedTicks;
                     }
                 }
@@ -1619,14 +1644,46 @@ namespace CatchCapture.Recording
             _isDisposed = true;
             
             _isRecording = false;
+            _stopWriting = true;
             _cts?.Cancel();
             _cts?.Dispose();
             _frames.Clear();
             _frameDelays.Clear();
+            _frameQueue = null;
+
+            // FFmpeg 프로세스 및 임시 비디오 파일 정리
+            try { _ffmpegStdin?.Close(); } catch { }
+            try { _ffmpegStdin?.Dispose(); } catch { }
+            _ffmpegStdin = null;
+
+            if (_ffmpegProcess != null)
+            {
+                try
+                {
+                    if (!_ffmpegProcess.HasExited)
+                    {
+                        _ffmpegProcess.Kill(entireProcessTree: true);
+                    }
+                }
+                catch { }
+                try { _ffmpegProcess.Dispose(); } catch { }
+                _ffmpegProcess = null;
+            }
+
+            if (!string.IsNullOrEmpty(_tempVideoPath) && File.Exists(_tempVideoPath))
+            {
+                try { File.Delete(_tempVideoPath); } catch { }
+                _tempVideoPath = null;
+            }
             
-            // 오디오 정리
-            _audioWriter?.Dispose();
-            _audioCapture?.Dispose();
+            // 오디오 정리 (DataAvailable 콜백과 동기화)
+            lock (_audioLock)
+            {
+                try { _audioWriter?.Dispose(); } catch { }
+                _audioWriter = null;
+                try { _audioCapture?.Dispose(); } catch { }
+                _audioCapture = null;
+            }
             if (!string.IsNullOrEmpty(_tempAudioPath) && File.Exists(_tempAudioPath))
             {
                 try { File.Delete(_tempAudioPath); } catch { }

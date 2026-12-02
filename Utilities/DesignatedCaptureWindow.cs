@@ -97,7 +97,7 @@ namespace CatchCapture.Utilities
                 int vkCode = Marshal.ReadInt32(lParam);
                 if (vkCode == VK_F5)
                 {
-                    Dispatcher.Invoke(() => CaptureAndNotify());
+                    Dispatcher.BeginInvoke(new Action(CaptureAndNotify));
                     return (IntPtr)1; // Swallow Key
                 }
             }
@@ -600,9 +600,13 @@ namespace CatchCapture.Utilities
             _headerBar.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             double hbh = _headerBar.DesiredSize.Height;
 
-            // 상단 충돌 체크: 창의 절대 위치 + 사각형 상단 위치로 화면 좌표 계산
+            // 상단 충돌 체크: 현재 모니터의 작업 영역 상단 기준 (음수 좌표 모니터 포함)
             double screenTop = Top + rect.Top;
-            bool shouldPlaceAtBottom = screenTop < 40;
+            var monitorWorkArea = DisplayCoordinateHelper.GetMonitorWorkAreaDipFromScreenPoint(
+                this,
+                (int)Math.Round(PointToScreen(new Point(rect.Left + rect.Width / 2, rect.Top)).X),
+                (int)Math.Round(PointToScreen(new Point(rect.Left + rect.Width / 2, rect.Top)).Y));
+            bool shouldPlaceAtBottom = screenTop < monitorWorkArea.Top + 40;
 
             double headerLeft = rect.Left;
             double headerTop;

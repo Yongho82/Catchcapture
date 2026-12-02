@@ -13,12 +13,40 @@ namespace CatchCapture.Recording
     /// </summary>
     public static class FFmpegDownloader
     {
-        // 다운로드 URL 목록 (미러)
+        // 다운로드 URL 목록 (고정 릴리즈 버전)
         private static readonly string[] DownloadUrls = new[] 
         {
-            "https://github.com/GyanD/codexffmpeg/releases/download/7.1/ffmpeg-7.1-essentials_build.zip", // Primary
-            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" // Backup
+            "https://github.com/GyanD/codexffmpeg/releases/download/7.1/ffmpeg-7.1-essentials_build.zip"
         };
+
+        private static bool IsPackagedApp()
+        {
+            try
+            {
+                _ = Windows.ApplicationModel.Package.Current.Id;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsValidWindowsExecutable(string filePath)
+        {
+            try
+            {
+                var info = new FileInfo(filePath);
+                if (!info.Exists || info.Length < 1024) return false;
+                using var fs = File.OpenRead(filePath);
+                Span<byte> header = stackalloc byte[2];
+                return fs.Read(header) == 2 && header[0] == (byte)'M' && header[1] == (byte)'Z';
+            }
+            catch
+            {
+                return false;
+            }
+        }
         
         /// <summary>
         /// FFmpeg 실행 파일 경로 가져오기 (설치된 경우)
@@ -130,8 +158,15 @@ namespace CatchCapture.Recording
         /// </summary>
         public static async Task<bool> DownloadFFmpegAsync(IProgress<int>? progress = null)
         {
-            string tempZip = Path.Combine(Path.GetTempPath(), "ffmpeg_download.zip");
-            string tempExtract = Path.Combine(Path.GetTempPath(), "ffmpeg_extract");
+            // Microsoft Store(MSIX) 패키지 앱에서는 내장 ffmpeg.exe를 사용하며 런타임 외부 바이너리 다운로드를 허용하지 않음
+            if (IsPackagedApp())
+            {
+                System.Diagnostics.Debug.WriteLine("[FFmpeg] Skipping external download inside packaged MSIX environment.");
+                return false;
+            }
+
+            string runId = Guid.NewGuid().ToString("N");
+            string tempZip = Path.Combine(Path.GetTempPath(), $"ffmpeg_download_{runId}.zip");
             string targetDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CatchCapture", "ffmpeg");
             
             try 
@@ -145,78 +180,87 @@ namespace CatchCapture.Recording
                 return false;
             }
 
-            // URL 순차 시도
-            foreach (var url in DownloadUrls)
+            try
             {
-                try
+                // URL 순차 시도
+                foreach (var url in DownloadUrls)
                 {
-                    progress?.Report(0);
-                    
-                    // cleanup
-                    if (File.Exists(tempZip)) File.Delete(tempZip);
-                    if (Directory.Exists(tempExtract)) Directory.Delete(tempExtract, true);
-                    
-                    using (var client = new HttpClient())
+                    try
                     {
-                        client.Timeout = TimeSpan.FromMinutes(20);
-                        client.DefaultRequestHeaders.Add("User-Agent", "CatchCapture");
-                        
-                        using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
-                        response.EnsureSuccessStatusCode();
-                        
-                        var totalBytes = response.Content.Headers.ContentLength ?? 0;
-                        using var contentStream = await response.Content.ReadAsStreamAsync();
-                        using var fileStream = new FileStream(tempZip, FileMode.Create, FileAccess.Write, FileShare.None);
-                        
-                        var buffer = new byte[81920];
-                        long totalRead = 0;
-                        int bytesRead;
-                        
-                        while ((bytesRead = await contentStream.ReadAsync(buffer, 0, buffer.Length)) > 0)
+                        progress?.Report(0);
+
+                        if (File.Exists(tempZip)) File.Delete(tempZip);
+
+                        using (var client = new HttpClient())
                         {
-                            await fileStream.WriteAsync(buffer, 0, bytesRead);
-                            totalRead += bytesRead;
-                            if (totalBytes > 0)
+                            client.Timeout = TimeSpan.FromMinutes(20);
+                            client.DefaultRequestHeaders.Add("User-Agent", "CatchCapture");
+
+                            using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+                            response.EnsureSuccessStatusCode();
+
+                            var totalBytes = response.Content.Headers.ContentLength ?? 0;
+                            using var contentStream = await response.Content.ReadAsStreamAsync();
+                            using var fileStream = new FileStream(tempZip, FileMode.Create, FileAccess.Write, FileShare.None);
+
+                            var buffer = new byte[81920];
+                            long totalRead = 0;
+                            int bytesRead;
+
+                            while ((bytesRead = await contentStream.ReadAsync(buffer, 0, buffer.Length)) > 0)
                             {
-                                int percent = (int)((totalRead * 50) / totalBytes);
-                                progress?.Report(percent);
+                                await fileStream.WriteAsync(buffer, 0, bytesRead);
+                                totalRead += bytesRead;
+                                if (totalBytes > 0)
+                                {
+                                    int percent = (int)((totalRead * 60) / totalBytes);
+                                    progress?.Report(percent);
+                                }
                             }
                         }
-                    }
-                    
-                    progress?.Report(50);
-                    
-                    // 압축 해제
-                    ZipFile.ExtractToDirectory(tempZip, tempExtract, true);
-                    progress?.Report(70);
-                    
-                    // ffmpeg.exe 찾기
-                    bool found = false;
-                    var exeFiles = Directory.GetFiles(tempExtract, "ffmpeg.exe", SearchOption.AllDirectories);
-                    
-                    if (exeFiles.Length > 0)
-                    {
+
+                        progress?.Report(65);
+
+                        // Zip Slip 방지: 전체 압축 해제 대신 검증된 ffmpeg.exe 엔트리만 스트리밍 추출
                         string destPath = Path.Combine(targetDir, "ffmpeg.exe");
-                        File.Copy(exeFiles[0], destPath, true);
-                        found = true;
+                        string tempExePath = destPath + $".{runId}.tmp";
+                        bool found = false;
+
+                        using (var archive = ZipFile.OpenRead(tempZip))
+                        {
+                            var exeEntry = archive.Entries.FirstOrDefault(e =>
+                                !string.IsNullOrEmpty(e.Name) &&
+                                e.Name.Equals("ffmpeg.exe", StringComparison.OrdinalIgnoreCase));
+
+                            if (exeEntry != null)
+                            {
+                                using var entryStream = exeEntry.Open();
+                                using var outStream = new FileStream(tempExePath, FileMode.Create, FileAccess.Write, FileShare.None);
+                                await entryStream.CopyToAsync(outStream);
+                                found = true;
+                            }
+                        }
+
+                        if (!found || !IsValidWindowsExecutable(tempExePath))
+                        {
+                            try { if (File.Exists(tempExePath)) File.Delete(tempExePath); } catch { }
+                            throw new Exception("압축 파일 내에서 유효한 ffmpeg.exe를 찾을 수 없습니다.");
+                        }
+
+                        File.Move(tempExePath, destPath, overwrite: true);
+                        progress?.Report(100);
+                        return true;
                     }
-                    
-                    if (!found) throw new Exception("압축 파일 내에서 ffmpeg.exe를 찾을 수 없습니다.");
-                    
-                    progress?.Report(100);
-                    
-                    // 정리
-                    if (File.Exists(tempZip)) File.Delete(tempZip);
-                    if (Directory.Exists(tempExtract)) Directory.Delete(tempExtract, true);
-                    
-                    // 성공 메시지는 호출하는 쪽에서 표시
-                    return true; // 성공 시 즉시 리턴
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine($"[FFmpeg] Download failed for {url}: {ex.Message}");
+                        continue;
+                    }
                 }
-                catch (Exception)
-                {
-                    // 이번 URL 실패 - 다음 URL 시도
-                    continue; 
-                }
+            }
+            finally
+            {
+                try { if (File.Exists(tempZip)) File.Delete(tempZip); } catch { }
             }
             
             // 모든 URL 실패
@@ -231,6 +275,12 @@ namespace CatchCapture.Recording
             try
             {
                 if (!File.Exists(sourcePath)) return false;
+                if (!Path.GetExtension(sourcePath).Equals(".exe", StringComparison.OrdinalIgnoreCase) ||
+                    !IsValidWindowsExecutable(sourcePath))
+                {
+                    CatchCapture.CustomMessageBox.Show("유효한 Windows 실행 파일(.exe)이 아닙니다.", "오류", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return false;
+                }
                 
                 string targetDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CatchCapture", "ffmpeg");
                 if (!Directory.Exists(targetDir)) Directory.CreateDirectory(targetDir);

@@ -96,11 +96,7 @@ namespace CatchCapture
                 InitializeTips();
                 InitializeTipTimer();
                 
-                CatchCapture.Resources.LocalizationManager.LanguageChanged += (s, e) => 
-                {
-                    InitializeTips();
-                    UpdateUIText();
-                };
+                CatchCapture.Resources.LocalizationManager.LanguageChanged += OnLanguageChanged;
 
                 // Restore View Mode
                 var settings = Models.Settings.Load();
@@ -118,7 +114,7 @@ namespace CatchCapture
         {
             var settings = Settings.Load();
             
-            // 크기 복원 시 최소 크기 강제 적용 (짜부되는 현상 방지)
+            // 크기 복원 시 최소 크기 강제 적용 및 현재 모니터 작업 영역 클램핑
             if (settings.HistoryWindowWidth > 0) 
             {
                 this.Width = Math.Max(this.MinWidth, settings.HistoryWindowWidth);
@@ -128,6 +124,8 @@ namespace CatchCapture
             {
                 this.Height = Math.Max(this.MinHeight, settings.HistoryWindowHeight);
             }
+
+            DisplayCoordinateHelper.FitWindowToMonitorWorkArea(this, 0.94, 0.94);
 
             // [Fix] Disable saved position to ensure window opens centered on primary screen
             // if (settings.HistoryWindowLeft != -9999) this.Left = settings.HistoryWindowLeft;
@@ -214,11 +212,21 @@ namespace CatchCapture
                 settings.Save();
             }
 
+            CatchCapture.Resources.LocalizationManager.LanguageChanged -= OnLanguageChanged;
             if (_tipTimer != null)
             {
                 _tipTimer.Stop();
                 _tipTimer = null;
             }
+        }
+
+        private void OnLanguageChanged(object? sender, EventArgs e)
+        {
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                InitializeTips();
+                UpdateUIText();
+            }));
         }
 
         private async void RefreshCounts()
@@ -503,7 +511,9 @@ namespace CatchCapture
             string search = TxtFilterFileName.Text;
             DateTime? from = DateFrom.SelectedDate;
             DateTime? to = DateTo.SelectedDate;
-            string? type = (CmbFileType.SelectedItem as ComboBoxItem)?.Content?.ToString();
+            string type = "ALL";
+            if (CmbFileType.SelectedItem == CbiTypeImage) type = "IMAGE";
+            else if (CmbFileType.SelectedItem == CbiTypeMedia) type = "MEDIA";
 
             LoadHistory(_currentFilter, search, from, to, type);
             PopupFilter.IsOpen = false;
@@ -814,7 +824,7 @@ namespace CatchCapture
                 EditMemoBox.Text = item.Memo;
                 EditMemoBox.Visibility = Visibility.Collapsed;
                 TxtMemoDisplay.Visibility = Visibility.Visible;
-                BtnEditMemo.Content = LocalizationManager.GetString("Save");
+                BtnEditMemo.Content = LocalizationManager.GetString("Edit");
 
                 // Default metadata (DB values first)
                 TxtPreviewSize.Text = !string.IsNullOrEmpty(item.Resolution) ? item.Resolution : "-";
@@ -1014,6 +1024,8 @@ namespace CatchCapture
 
                     if (image == null) return;
                     
+                    if (!NoteLockCheckWindow.EnsureUnlocked(Settings.Load(), this)) return;
+
                     var noteWin = new NoteInputWindow(image, item.SourceApp, item.SourceTitle);
                     noteWin.Show();
                 }

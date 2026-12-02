@@ -5,7 +5,7 @@
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:controls="clr-namespace:CatchCapture.Controls"
         mc:Ignorable="d"
-        Title="캐치캡처-글쓰기" Height="980" Width="1200"
+        Title="캐치캡처-글쓰기" Height="760" Width="1000"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         UseLayoutRounding="True"
         WindowStartupLocation="CenterScreen" ShowInTaskbar="True" ResizeMode="CanResize"

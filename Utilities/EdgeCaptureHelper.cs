@@ -159,7 +159,7 @@ namespace CatchCapture.Utilities
                     Width = sourceWidth,
                     Height = sourceHeight,
                     CornerRadius = new System.Windows.CornerRadius(actualRadius),
-                    Background = new System.Windows.Media.ImageBrush(source) { Stretch = System.Windows.Media.Stretch.None },
+                    Background = new System.Windows.Media.ImageBrush(source) { Stretch = System.Windows.Media.Stretch.Fill },
                     BorderBrush = new System.Windows.Media.SolidColorBrush(borderColor),
                     BorderThickness = new System.Windows.Thickness(borderThickness),
                     SnapsToDevicePixels = true
@@ -194,7 +194,8 @@ namespace CatchCapture.Utilities
                 border.Arrange(new System.Windows.Rect(padding, padding, sourceWidth, sourceHeight));
                 container.UpdateLayout();
 
-                var rtb = new System.Windows.Media.Imaging.RenderTargetBitmap(targetWidth, targetHeight, source.DpiX, source.DpiY, System.Windows.Media.PixelFormats.Pbgra32);
+                // 1 DIP = 1 물리 픽셀(96 DPI)로 렌더링해 sourceWidth x sourceHeight와 일치시킴
+                var rtb = new System.Windows.Media.Imaging.RenderTargetBitmap(targetWidth, targetHeight, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
                 rtb.Render(container);
                 rtb.Freeze();
                 return rtb;

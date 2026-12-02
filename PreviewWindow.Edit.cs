@@ -212,6 +212,17 @@ namespace CatchCapture
                      if (_activeCropHandle.Contains("N")) r.Y -= (10 - r.Height);
                      r.Height = 10;
                  }
+
+                 // Clamp to ImageCanvas bounds
+                 double maxW = ImageCanvas.Width > 0 ? ImageCanvas.Width : ImageCanvas.ActualWidth;
+                 double maxH = ImageCanvas.Height > 0 ? ImageCanvas.Height : ImageCanvas.ActualHeight;
+                 if (maxW > 10 && maxH > 10)
+                 {
+                     if (r.X < 0) { r.Width = Math.Max(10, r.Width + r.X); r.X = 0; }
+                     if (r.Y < 0) { r.Height = Math.Max(10, r.Height + r.Y); r.Y = 0; }
+                     if (r.X + r.Width > maxW) r.Width = Math.Max(10, maxW - r.X);
+                     if (r.Y + r.Height > maxH) r.Height = Math.Max(10, maxH - r.Y);
+                 }
                  
                  _cropArea = r;
                  UpdateCropVisuals();
@@ -471,11 +482,13 @@ namespace CatchCapture
             }
             else
             {
-                // 드래그 있음 → 사각형 영역 내 배경 제거
-                int x1 = (int)Math.Min(magicWandStartPoint.X, endPoint.X);
-                int y1 = (int)Math.Min(magicWandStartPoint.Y, endPoint.Y);
-                int x2 = (int)Math.Max(magicWandStartPoint.X, endPoint.X);
-                int y2 = (int)Math.Max(magicWandStartPoint.Y, endPoint.Y);
+                // 드래그 있음 → 사각형 영역 내 배경 제거 (DIP 좌표를 픽셀 좌표로 변환)
+                double scaleX = (currentImage != null && currentImage.Width > 0) ? currentImage.PixelWidth / currentImage.Width : 1.0;
+                double scaleY = (currentImage != null && currentImage.Height > 0) ? currentImage.PixelHeight / currentImage.Height : 1.0;
+                int x1 = (int)Math.Round(Math.Min(magicWandStartPoint.X, endPoint.X) * scaleX);
+                int y1 = (int)Math.Round(Math.Min(magicWandStartPoint.Y, endPoint.Y) * scaleY);
+                int x2 = (int)Math.Round(Math.Max(magicWandStartPoint.X, endPoint.X) * scaleX);
+                int y2 = (int)Math.Round(Math.Max(magicWandStartPoint.Y, endPoint.Y) * scaleY);
                 
                 ApplyMagicWandInRegion(x1, y1, x2, y2);
             }
@@ -516,8 +529,13 @@ namespace CatchCapture
                 SaveForUndo();
                 /* Manual stack management replaced by SaveForUndo() to prevent crashes */
 
-                // BitmapSource를 WriteableBitmap으로 변환
-                WriteableBitmap writeable = new WriteableBitmap(currentImage);
+                // BitmapSource를 Bgra32로 정규화한 뒤 WriteableBitmap으로 변환 (Bgr24/Indexed8 크래시 방지)
+                BitmapSource bgraSource = currentImage;
+                if (bgraSource.Format != PixelFormats.Bgra32 && bgraSource.Format != PixelFormats.Pbgra32)
+                {
+                    bgraSource = new FormatConvertedBitmap(bgraSource, PixelFormats.Bgra32, null, 0);
+                }
+                WriteableBitmap writeable = new WriteableBitmap(bgraSource);
                 
                 int width = writeable.PixelWidth;
                 int height = writeable.PixelHeight;
@@ -596,12 +614,11 @@ namespace CatchCapture
 
             try
             {
-                // magicWandStartPoint 사용 (드래그 시작점)
-                Point clickPoint = magicWandStartPoint;
-                
-                // 클릭 좌표가 이미지 범위 내인지 확인
-                int x = (int)clickPoint.X;
-                int y = (int)clickPoint.Y;
+                // magicWandStartPoint (DIP)를 실제 이미지 픽셀 좌표로 변환
+                double scaleX = currentImage.Width > 0 ? currentImage.PixelWidth / currentImage.Width : 1.0;
+                double scaleY = currentImage.Height > 0 ? currentImage.PixelHeight / currentImage.Height : 1.0;
+                int x = (int)Math.Round(magicWandStartPoint.X * scaleX);
+                int y = (int)Math.Round(magicWandStartPoint.Y * scaleY);
                 
                 WriteLog($"ApplyMagicWand: 클릭 좌표({x}, {y}), 이미지 크기({currentImage.PixelWidth}, {currentImage.PixelHeight})");
                 
@@ -615,8 +632,13 @@ namespace CatchCapture
                 SaveForUndo();
                 /* Manual stack management replaced by SaveForUndo() to prevent crashes */
 
-                // BitmapSource를 WriteableBitmap으로 변환
-                WriteableBitmap writeable = new WriteableBitmap(currentImage);
+                // BitmapSource를 Bgra32로 정규화한 뒤 WriteableBitmap으로 변환 (Bgr24/Indexed8 크래시 방지)
+                BitmapSource bgraSource = currentImage;
+                if (bgraSource.Format != PixelFormats.Bgra32 && bgraSource.Format != PixelFormats.Pbgra32)
+                {
+                    bgraSource = new FormatConvertedBitmap(bgraSource, PixelFormats.Bgra32, null, 0);
+                }
+                WriteableBitmap writeable = new WriteableBitmap(bgraSource);
                 
                 // 픽셀 데이터 추출
                 int width = writeable.PixelWidth;
@@ -671,21 +693,15 @@ namespace CatchCapture
             
             bool[,] visited = new bool[width, height];
             Queue<(int x, int y)> queue = new Queue<(int, int)>();
-            queue.Enqueue((startX, startY));
+            if (startX >= 0 && startX < width && startY >= 0 && startY < height)
+            {
+                visited[startX, startY] = true;
+                queue.Enqueue((startX, startY));
+            }
 
             while (queue.Count > 0)
             {
                 var (x, y) = queue.Dequeue();
-
-                // 범위 체크
-                if (x < 0 || x >= width || y < 0 || y >= height)
-                    continue;
-
-                // 이미 방문한 픽셀
-                if (visited[x, y])
-                    continue;
-
-                visited[x, y] = true;
 
                 int index = (y * stride) + (x * 4);
                 byte b = pixels[index];
@@ -706,11 +722,11 @@ namespace CatchCapture
                     // 투명하게 처리
                     pixels[index + 3] = 0; // Alpha = 0
 
-                    // 4방향 이웃 추가
-                    queue.Enqueue((x + 1, y));
-                    queue.Enqueue((x - 1, y));
-                    queue.Enqueue((x, y + 1));
-                    queue.Enqueue((x, y - 1));
+                    // 4방향 이웃 추가 (Enqueue 전 visited 마킹으로 중복 큐잉 방지)
+                    if (x + 1 < width && !visited[x + 1, y]) { visited[x + 1, y] = true; queue.Enqueue((x + 1, y)); }
+                    if (x - 1 >= 0 && !visited[x - 1, y]) { visited[x - 1, y] = true; queue.Enqueue((x - 1, y)); }
+                    if (y + 1 < height && !visited[x, y + 1]) { visited[x, y + 1] = true; queue.Enqueue((x, y + 1)); }
+                    if (y - 1 >= 0 && !visited[x, y - 1]) { visited[x, y - 1] = true; queue.Enqueue((x, y - 1)); }
                 }
             }
         }

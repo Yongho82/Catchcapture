@@ -813,12 +813,17 @@ namespace CatchCapture.Recording
         
         #region 녹화 제어
         
+        private bool _isStartingRecording;
+
         /// <summary>
         /// 녹화 시작
         /// </summary>
         private async void StartRecording()
         {
-            if (IsRecording) return;
+            if (IsRecording || _isStartingRecording) return;
+            _isStartingRecording = true;
+            try
+            {
 
             // === 여기부터 FFmpeg 자동 다운로드 (당신 기존 코드에 딱 맞춤) ===
             // === FFmpeg 필수 확인 ===
@@ -1094,6 +1099,11 @@ namespace CatchCapture.Recording
 
             // 녹화 중 툴팁 비활성화 (캡처 방지)
             SetToolTipsEnabled(false);
+            }
+            finally
+            {
+                _isStartingRecording = false;
+            }
         }
         
         /// <summary>
@@ -1528,7 +1538,8 @@ namespace CatchCapture.Recording
         /// </summary>
         private void CheckDocking()
         {
-            if (Math.Abs(Top) <= DOCK_THRESHOLD)
+            var screen = CatchCapture.Utilities.DisplayCoordinateHelper.GetMonitorWorkAreaDip(this);
+            if (Math.Abs(Top - screen.Top) <= DOCK_THRESHOLD)
             {
                 DockToTop();
             }
@@ -1539,9 +1550,9 @@ namespace CatchCapture.Recording
         /// </summary>
         private void DockToTop()
         {
-            var screen = SystemParameters.WorkArea;
-            Left = (screen.Width - Width) / 2;
-            Top = 0;
+            var screen = CatchCapture.Utilities.DisplayCoordinateHelper.GetMonitorWorkAreaDip(this);
+            Left = screen.Left + (screen.Width - Width) / 2;
+            Top = screen.Top;
             _isDocked = true;
             
             // 자동 숨김 체크 시작

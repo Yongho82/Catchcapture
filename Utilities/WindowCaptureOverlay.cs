@@ -105,6 +105,7 @@ namespace CatchCapture.Utilities
             Top = SystemParameters.VirtualScreenTop;
             Width = SystemParameters.VirtualScreenWidth;
             Height = SystemParameters.VirtualScreenHeight;
+            DisplayCoordinateHelper.InstallVirtualScreenSpan(this);
 
             // UI 구성
             var canvas = new Canvas();
@@ -295,7 +296,7 @@ namespace CatchCapture.Utilities
                 // 캡처된 영역의 화면 좌표 저장
                 CapturedRect = new Rect(rect.Left, rect.Top, width, height);
 
-                var bitmap = new System.Drawing.Bitmap(width, height);
+                using var bitmap = new System.Drawing.Bitmap(width, height);
                 using (var g = System.Drawing.Graphics.FromImage(bitmap))
                 {
                     // 화면에서 직접 복사

@@ -31,7 +31,7 @@ namespace CatchCapture.Utilities
                 content.Add(new StringContent(apiKey), "key");
                 content.Add(new StringContent(base64Image), "image");
 
-                var response = await client.PostAsync("https://api.imgbb.com/1/upload", content);
+                using var response = await client.PostAsync("https://api.imgbb.com/1/upload", content);
                 var responseString = await response.Content.ReadAsStringAsync();
 
                 if (!response.IsSuccessStatusCode)

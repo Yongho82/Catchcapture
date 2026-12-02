@@ -26,7 +26,36 @@ namespace CatchCapture.Controls
             InitializeEvents();
             BuildColorPalette();
             UpdateLocalization();
-            ResLoc.LanguageChanged += (s, e) => UpdateLocalization();
+            this.Loaded += ToolOptionsControl_Loaded;
+            this.Unloaded += ToolOptionsControl_Unloaded;
+            ResLoc.LanguageChanged += OnLanguageChanged;
+            _isLanguageHooked = true;
+        }
+
+        private bool _isLanguageHooked;
+
+        private void ToolOptionsControl_Loaded(object sender, RoutedEventArgs e)
+        {
+            if (!_isLanguageHooked)
+            {
+                ResLoc.LanguageChanged += OnLanguageChanged;
+                _isLanguageHooked = true;
+            }
+        }
+
+        private void ToolOptionsControl_Unloaded(object sender, RoutedEventArgs e)
+        {
+            if (_isLanguageHooked)
+            {
+                ResLoc.LanguageChanged -= OnLanguageChanged;
+                _isLanguageHooked = false;
+            }
+            _saveDebounceTimer?.Stop();
+        }
+
+        private void OnLanguageChanged(object? sender, EventArgs e)
+        {
+            Dispatcher.BeginInvoke(new Action(UpdateLocalization));
         }
 
         public void Initialize(SharedCanvasEditor editor)

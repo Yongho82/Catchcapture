@@ -76,8 +76,8 @@ namespace CatchCapture.Utilities
                 int vkCode = Marshal.ReadInt32(lParam);
                 if (vkCode == VK_F1)
                 {
-                    // Dispatch to UI Thread
-                    Dispatcher.Invoke(() => HandleF1());
+                    // Dispatch asynchronously so the low-level hook callback returns immediately
+                    Dispatcher.BeginInvoke(new Action(HandleF1));
                     return (IntPtr)1; // Swallow key
                 }
             }
@@ -156,11 +156,13 @@ namespace CatchCapture.Utilities
                 Cursor = Cursors.Cross
             };
 
-            // 배경 이미지 설정
+            // 배경 이미지 설정 (VirtualScreen DIP 영역에 맞춰 스트레치)
             var backgroundImage = new Image
             {
                 Source = screenshot,
-                Stretch = Stretch.None,
+                Width = vWidth,
+                Height = vHeight,
+                Stretch = Stretch.Fill,
                 Opacity = 1.0 // 완전 불투명 (동영상 등 움직이는 화면 잔상 방지)
             };
             // 캔버스 내 좌표는 (0, 0)부터 시작 (창 자체가 이미 VirtualScreen 위치에 있음)
@@ -177,6 +179,20 @@ namespace CatchCapture.Utilities
                 IsHitTestVisible = false // 마우스 이벤트는 윈도우로 통과
             };
             canvas.Children.Add(dimLayer);
+
+            DisplayCoordinateHelper.InstallVirtualScreenSpan(this, dipBounds =>
+            {
+                double w = Math.Max(100, dipBounds.Width);
+                double h = Math.Max(100, dipBounds.Height);
+                offsetX = dipBounds.Left;
+                offsetY = dipBounds.Top;
+                canvas.Width = w;
+                canvas.Height = h;
+                backgroundImage.Width = w;
+                backgroundImage.Height = h;
+                dimLayer.Width = w;
+                dimLayer.Height = h;
+            });
             // 마우스 커서 따라다니는 툴팁 생성
             var tooltipText = new TextBlock
             {
@@ -322,18 +338,14 @@ namespace CatchCapture.Utilities
                 return;
             }
             
-            // 캔버스 좌표는 창 기준 상대 좌표이므로, 스크린샷 좌표로 변환
-            // 캔버스 좌표 + 절대 오프셋 = 스크린샷 내부 좌표
-            int screenshotX = (int)x;
-            int screenshotY = (int)y;
-            
-            // 화면 경계 체크
-            if (screenshotX < 0) { width += screenshotX; screenshotX = 0; }
-            if (screenshotY < 0) { height += screenshotY; screenshotY = 0; }
-            if (screenshotX + width > screenshot.PixelWidth) width = screenshot.PixelWidth - screenshotX;
-            if (screenshotY + height > screenshot.PixelHeight) height = screenshot.PixelHeight - screenshotY;
-            
-            if (width <= 0 || height <= 0)
+            // 캔버스 DIP 좌표를 물리 스크린샷 픽셀 좌표로 변환
+            var area = DisplayCoordinateHelper.DipRectToBitmapRect(
+                this,
+                new Rect(x, y, width, height),
+                screenshot.PixelWidth,
+                screenshot.PixelHeight);
+
+            if (area.Width <= 0 || area.Height <= 0)
             {
                 canvas.Children.Remove(currentRectangle);
                 currentRectangle = null;
@@ -342,8 +354,7 @@ namespace CatchCapture.Utilities
             
             try
             {
-                // 선택 영역 캡처 (스크린샷 좌표 사용)
-                var area = new Int32Rect(screenshotX, screenshotY, width, height);
+                // 선택 영역 캡처 (물리 픽셀 좌표 사용)
                 var croppedBitmap = new CroppedBitmap(screenshot, area);
                 
                 // 복사본 생성 (freeze)

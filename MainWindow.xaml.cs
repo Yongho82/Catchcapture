@@ -81,7 +81,7 @@ public partial class MainWindow : Window
     private WeakReference<BitmapSource>? preloadedScreenshotRef;
     private DateTime preloadedTime;
     private DateTime _lastCaptureActivityTime = DateTime.Now; // ★ 마지막 캡처/활동 시간 (장시간 방치 감지용)
-    private bool isPreloading = false;
+    private int _isPreloadingFlag = 0;
 
     // 글로벌 단축키 관련
     private const int WM_HOTKEY = 0x0312;
@@ -185,6 +185,14 @@ public partial class MainWindow : Window
         InitializeScreenshotCache();
         UpdateOpenEditorToggleUI();
 
+        try
+        {
+            Microsoft.Win32.SystemEvents.PowerModeChanged += OnSystemEnvironmentReset;
+            Microsoft.Win32.SystemEvents.SessionSwitch += OnSystemEnvironmentReset;
+            Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnSystemEnvironmentReset;
+        }
+        catch { }
+
         // [Cross-computer Registry] Ownership Loss Handler - 제거됨 (ReadOnly 모드로 대체)
         // DatabaseManager.Instance.OwnershipLost += OnDatabaseOwnershipLost;
 
@@ -207,9 +215,6 @@ public partial class MainWindow : Window
 
             // 지연 캡처 UI 초기화
             UpdateDelayCaptureUI();
-
-            // 언어 변경 즉시 반영
-            LocalizationManager.LanguageChanged += MainWindow_LanguageChanged;
 
             // ★★★ 자동시작인 경우 트레이 아이콘으로만 시작 ★★★
             if (isAutoStart)
@@ -263,6 +268,7 @@ public partial class MainWindow : Window
             ScreenRecordButtonText.Text = LocalizationManager.GetString("ScreenRecording");
 
             AdjustMainWindowHeightForMenuCount();
+            DisplayCoordinateHelper.FitWindowToMonitorWorkArea(this, 0.94, 0.94);
 
             // History & Trash Cleanup
             try
@@ -363,6 +369,7 @@ public partial class MainWindow : Window
             UpdateOpenEditorToggleUI();
             UpdateMenuButtonOrder();
             AdjustMainWindowHeightForMenuCount();
+            DisplayCoordinateHelper.FitWindowToMonitorWorkArea(this, 0.94, 0.94);
 
             // [추가] 단축키 및 트레이 메뉴 갱신 (언어 등 변경 대응)
             RegisterGlobalHotkeys();
@@ -521,8 +528,36 @@ public partial class MainWindow : Window
         RebuildTrayMenu();
     }
 
+    private static void DisposeToolStripItems(System.Windows.Forms.ToolStripItemCollection items)
+    {
+        foreach (System.Windows.Forms.ToolStripItem item in items)
+        {
+            if (item is System.Windows.Forms.ToolStripMenuItem mi && mi.HasDropDownItems)
+            {
+                DisposeToolStripItems(mi.DropDownItems);
+            }
+            item.Image?.Dispose();
+            item.Image = null;
+        }
+    }
+
+    private void DisposeTrayMenu()
+    {
+        if (trayContextMenu != null)
+        {
+            try
+            {
+                DisposeToolStripItems(trayContextMenu.Items);
+                trayContextMenu.Dispose();
+            }
+            catch { }
+            trayContextMenu = null;
+        }
+    }
+
     private void RebuildTrayMenu()
     {
+        DisposeTrayMenu();
         trayContextMenu = new System.Windows.Forms.ContextMenuStrip();
         trayContextMenu.ShowImageMargin = true;
         trayContextMenu.ShowCheckMargin = false; 
@@ -915,12 +950,6 @@ public partial class MainWindow : Window
         {
             ShowTrayModeWindow();
         }
-        else if (!trayModeWindow.IsVisible)
-        {
-            // 창이 존재하지만 숨겨진 경우: 설정을 다시 로드하고 Show 호출
-            trayModeWindow.ReloadSettings();
-            trayModeWindow.Show();
-        }
         else
         {
             trayModeWindow.Hide();
@@ -1040,20 +1069,6 @@ public partial class MainWindow : Window
         }
     }
 
-    private void PositionTrayModeWindow()
-    {
-        // 화면 작업 영역 가져오기 (태스크바 제외)
-        var workArea = SystemParameters.WorkArea;
-
-        // 우측 하단에 위치 (트레이 근처)
-        this.Left = workArea.Right - this.Width - 10;
-        this.Top = workArea.Bottom - this.Height - 10;
-
-        // 위치 저장
-        settings.LastTrayLeft = this.Left;
-        settings.LastTrayTop = this.Top;
-    }
-
     public void SwitchToNormalMode()
     {
         // ★ 일반모드 상태 저장
@@ -1085,12 +1100,14 @@ public partial class MainWindow : Window
         this.ResizeMode = ResizeMode.CanResize;
         this.Topmost = false;
 
-        // 기본 크기로 복원
-        this.Width = currentViewMode == CaptureViewMode.Card ? 850 : 430;
-        this.Height = 692;
+        // 기본 크기로 복원 (현재 모니터 작업 영역에 맞게 클램핑)
+        var workArea = DisplayCoordinateHelper.GetMonitorWorkAreaDip(this);
+        double targetW = Math.Min(currentViewMode == CaptureViewMode.Card ? 850 : 430, Math.Max(400, workArea.Width * 0.94));
+        double targetH = Math.Min(692, Math.Max(460, workArea.Height * 0.94));
+        this.Width = targetW;
+        this.Height = targetH;
 
         // 사용자 요청: 모드 전환 시 또는 시작 시 항상 화면 정중앙에 배치
-        var workArea = SystemParameters.WorkArea;
         this.Left = (workArea.Width - this.Width) / 2 + workArea.Left;
         this.Top = (workArea.Height - this.Height) / 2 + workArea.Top;
         this.WindowStartupLocation = WindowStartupLocation.Manual;
@@ -1192,6 +1209,7 @@ public partial class MainWindow : Window
             }
 
             // 종료 시 트레이 아이콘 정리
+            DisposeTrayMenu();
             if (notifyIcon != null)
             {
                 notifyIcon.Visible = false;
@@ -1199,9 +1217,8 @@ public partial class MainWindow : Window
             }
 
             // 애플리케이션 완전 종료
-            Application.Current.Shutdown();
-
             base.OnClosing(e);
+            Application.Current.Shutdown();
         }
     }
 
@@ -1232,7 +1249,12 @@ public partial class MainWindow : Window
             if (currentViewMode == CaptureViewMode.Card) return;
             currentViewMode = CaptureViewMode.Card;
             
-            this.Width = 850;
+            var wa = DisplayCoordinateHelper.GetMonitorWorkAreaDip(this);
+            this.Width = Math.Min(850, Math.Max(400, wa.Width * 0.94));
+            if (this.Left + this.Width > wa.Right)
+            {
+                this.Left = Math.Max(wa.Left, wa.Right - this.Width);
+            }
             CaptureListPanel.ItemWidth = 210;
             CaptureListPanel.HorizontalAlignment = HorizontalAlignment.Left;
             if (EmptyStateActionPanel != null) EmptyStateActionPanel.Orientation = Orientation.Horizontal;
@@ -1245,7 +1267,8 @@ public partial class MainWindow : Window
             if (currentViewMode == CaptureViewMode.List) return;
             currentViewMode = CaptureViewMode.List;
             
-            this.Width = 430;
+            var wa = DisplayCoordinateHelper.GetMonitorWorkAreaDip(this);
+            this.Width = Math.Min(430, Math.Max(400, wa.Width * 0.94));
             CaptureListPanel.ItemWidth = 210; 
             CaptureListPanel.HorizontalAlignment = HorizontalAlignment.Center;
             if (EmptyStateActionPanel != null) EmptyStateActionPanel.Orientation = Orientation.Vertical;
@@ -1274,6 +1297,156 @@ public partial class MainWindow : Window
             if (historyWindow.WindowState == WindowState.Minimized)
                 historyWindow.WindowState = WindowState.Normal;
         }
+    }
+
+    private const string CatchNotePackageFamilyName = "Ezupsoft.64686C39252F7_ckdjm8rc0qw2j";
+    private const string CatchNoteAppUserModelId = "Ezupsoft.64686C39252F7_ckdjm8rc0qw2j!catchnotes";
+    private const string CatchNoteStoreUrl = "https://apps.microsoft.com/detail/9PPMJKMTBQGM?hl=ko-kr&gl=KR&ocid=pdpshare";
+
+    [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int SHParseDisplayName(string pszName, IntPtr pbc, out IntPtr ppidl, uint sfgaoIn, out uint psfgaoOut);
+
+    public async void BtnCatchNoteStore_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (await TryLaunchInstalledCatchNotesAsync())
+            {
+                return;
+            }
+
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = CatchNoteStoreUrl,
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"{ex.Message}", LocalizationManager.GetString("Error"), MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private static async Task<bool> TryLaunchInstalledCatchNotesAsync()
+    {
+        // 1. MSIX/Microsoft Store 패키지 조회 (비패키지 실행 환경에서 직접 앱 실행)
+        try
+        {
+            var pm = new Windows.Management.Deployment.PackageManager();
+            foreach (var pkg in pm.FindPackagesForUser(string.Empty))
+            {
+                bool isMatch = string.Equals(pkg.Id.FamilyName, CatchNotePackageFamilyName, StringComparison.OrdinalIgnoreCase)
+                            || (!string.IsNullOrEmpty(pkg.DisplayName) &&
+                                (pkg.DisplayName.Contains("Catch Notes", StringComparison.OrdinalIgnoreCase) ||
+                                 pkg.DisplayName.Contains("CatchNote", StringComparison.OrdinalIgnoreCase) ||
+                                 pkg.DisplayName.Contains("캐치노트", StringComparison.OrdinalIgnoreCase)));
+                if (!isMatch) continue;
+
+                var entries = await pkg.GetAppListEntriesAsync();
+                if (entries.Count > 0 && await entries[0].LaunchAsync())
+                {
+                    return true;
+                }
+            }
+        }
+        catch
+        {
+            // 패키지(MSIX) 샌드박스 환경 등에서는 FindPackagesForUser 접근이 제한될 수 있음
+        }
+
+        // 2. Shell AppsFolder에서 Catch Notes AUMID 존재 여부 확인 후 실행 (MSIX 샌드박스 호환)
+        try
+        {
+            if (SHParseDisplayName($"shell:AppsFolder\\{CatchNoteAppUserModelId}", IntPtr.Zero, out IntPtr pidl, 0, out _) == 0)
+            {
+                if (pidl != IntPtr.Zero) System.Runtime.InteropServices.Marshal.FreeCoTaskMem(pidl);
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "explorer.exe",
+                    Arguments = $"shell:AppsFolder\\{CatchNoteAppUserModelId}",
+                    UseShellExecute = true
+                });
+                return true;
+            }
+        }
+        catch { }
+
+        // 3. 커스텀 URI 스킴 지원 여부 확인
+        foreach (var scheme in new[] { "catchnotes", "catchnote" })
+        {
+            try
+            {
+                var uri = new Uri($"{scheme}://");
+                var support = await Windows.System.Launcher.QueryUriSupportAsync(uri, Windows.System.LaunchQuerySupportType.Uri);
+                if (support == Windows.System.LaunchQuerySupportStatus.Available)
+                {
+                    if (await Windows.System.Launcher.LaunchUriAsync(uri))
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        // 4. 일반 설치형(EXE) 레지스트리 검색 폴백
+        try
+        {
+            var roots = new (Microsoft.Win32.RegistryKey root, string subKey)[]
+            {
+                (Microsoft.Win32.Registry.CurrentUser, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+                (Microsoft.Win32.Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+                (Microsoft.Win32.Registry.LocalMachine, @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall")
+            };
+
+            foreach (var (root, subKey) in roots)
+            {
+                using var key = root.OpenSubKey(subKey);
+                if (key == null) continue;
+                foreach (var name in key.GetSubKeyNames())
+                {
+                    using var appKey = key.OpenSubKey(name);
+                    string? displayName = appKey?.GetValue("DisplayName") as string;
+                    if (string.IsNullOrWhiteSpace(displayName)) continue;
+
+                    if (displayName.Contains("Catch Notes", StringComparison.OrdinalIgnoreCase) ||
+                        displayName.Contains("CatchNote", StringComparison.OrdinalIgnoreCase) ||
+                        displayName.Contains("캐치노트", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string? installLoc = appKey?.GetValue("InstallLocation") as string;
+                        string? displayIcon = appKey?.GetValue("DisplayIcon") as string;
+                        string? exePath = null;
+
+                        if (!string.IsNullOrWhiteSpace(installLoc) && System.IO.Directory.Exists(installLoc))
+                        {
+                            string candidate = System.IO.Path.Combine(installLoc, "catch_notes.exe");
+                            if (System.IO.File.Exists(candidate)) exePath = candidate;
+                        }
+                        if (exePath == null && !string.IsNullOrWhiteSpace(displayIcon))
+                        {
+                            string cleaned = displayIcon.Trim().Trim('"').Split(',')[0];
+                            if (cleaned.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && System.IO.File.Exists(cleaned))
+                            {
+                                exePath = cleaned;
+                            }
+                        }
+
+                        if (!string.IsNullOrEmpty(exePath))
+                        {
+                            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                            {
+                                FileName = exePath,
+                                UseShellExecute = true
+                            });
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+
+        return false;
     }
 
     private void UpdateViewModeUI()
@@ -1538,9 +1711,9 @@ public partial class MainWindow : Window
     {
         // 이미 로딩 중이거나, 최근 1초 이내에 프리로딩한 게 있으면 스킵
         // ★ 속도 최적화: 캐시 유효 시간 3초로 연장
-        if (isPreloading || (DateTime.Now - preloadedTime).TotalSeconds < 3.0) return;
+        if ((DateTime.Now - preloadedTime).TotalSeconds < 3.0) return;
+        if (System.Threading.Interlocked.CompareExchange(ref _isPreloadingFlag, 1, 0) != 0) return;
 
-        isPreloading = true;
         try
         {
             // 백그라운드에서 조용히 캡처
@@ -1558,7 +1731,7 @@ public partial class MainWindow : Window
         }
         finally
         {
-            isPreloading = false;
+            System.Threading.Interlocked.Exchange(ref _isPreloadingFlag, 0);
         }
     }
 
@@ -2091,9 +2264,8 @@ public partial class MainWindow : Window
             }
             snippingWindow.Dispose();
 
-            // 메모리 정리
+            // UI 스레드 블로킹 GC 제거 (연속 ESC 반응성 확보)
             screenshot = null;
-            GC.Collect(0, GCCollectionMode.Forced);
         }
     }
 
@@ -2133,8 +2305,14 @@ public partial class MainWindow : Window
             }
             else if (scrollCaptureWindow.EscCancelled)
             {
-                // ESC로 취소 (캡처 시작 전) - 메인창 복원
-                if (!settings.IsTrayMode && this.Visibility != Visibility.Visible)
+                // ESC로 취소 (캡처 시작 전) - 현재 모드 창 복원
+                if (simpleModeWindow != null)
+                {
+                    simpleModeWindow._suppressActivatedExpand = true;
+                    simpleModeWindow.Show();
+                    simpleModeWindow.Activate();
+                }
+                else if (!settings.IsTrayMode && this.Visibility != Visibility.Visible)
                 {
                     this.Show();
                     this.WindowState = WindowState.Normal;
@@ -2143,8 +2321,14 @@ public partial class MainWindow : Window
             }
             else
             {
-                // 기타 취소 - 메인창 복원
-                if (!settings.IsTrayMode && this.Visibility != Visibility.Visible)
+                // 기타 취소 - 현재 모드 창 복원
+                if (simpleModeWindow != null)
+                {
+                    simpleModeWindow._suppressActivatedExpand = true;
+                    simpleModeWindow.Show();
+                    simpleModeWindow.Activate();
+                }
+                else if (!settings.IsTrayMode && this.Visibility != Visibility.Visible)
                 {
                     this.Show();
                     this.WindowState = WindowState.Normal;
@@ -2155,7 +2339,13 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             MessageBox.Show($"스크롤 캡처 오류: {ex.Message}", LocalizationManager.GetString("Error"), MessageBoxButton.OK, MessageBoxImage.Error);
-            if (!settings.IsTrayMode && this.Visibility != Visibility.Visible)
+            if (simpleModeWindow != null)
+            {
+                simpleModeWindow._suppressActivatedExpand = true;
+                simpleModeWindow.Show();
+                simpleModeWindow.Activate();
+            }
+            else if (!settings.IsTrayMode && this.Visibility != Visibility.Visible)
             {
                 this.Show();
                 this.WindowState = WindowState.Normal;
@@ -2714,7 +2904,13 @@ public partial class MainWindow : Window
             else
             {
                 // 캡처 취소 시
-                if (!settings.IsTrayMode)
+                if (simpleModeWindow != null)
+                {
+                    simpleModeWindow._suppressActivatedExpand = true;
+                    simpleModeWindow.Show();
+                    simpleModeWindow.Activate();
+                }
+                else if (!settings.IsTrayMode)
                 {
                     // 일반 모드: 메인 창 표시
                     this.Show();
@@ -2854,10 +3050,21 @@ public partial class MainWindow : Window
             string? fullPath = null;
 
             // 1. 이미 자동 저장된 파일이 있는지 확인
-            if (captureInfo.IsSaved && !string.IsNullOrEmpty(captureInfo.SavedPath) && System.IO.File.Exists(captureInfo.SavedPath))
+            bool isAlreadySaved = false;
+            string? savedPath = null;
+            if (Application.Current?.Dispatcher != null && !Application.Current.Dispatcher.HasShutdownStarted)
+            {
+                Application.Current.Dispatcher.Invoke(() =>
+                {
+                    isAlreadySaved = captureInfo.IsSaved;
+                    savedPath = captureInfo.SavedPath;
+                });
+            }
+
+            if (isAlreadySaved && !string.IsNullOrEmpty(savedPath) && System.IO.File.Exists(savedPath))
             {
                 // 사용자 지정 캡처 폴더에 이미 저장되어 있다면 해당 경로 사용
-                fullPath = captureInfo.SavedPath;
+                fullPath = savedPath;
             }
             else
             {
@@ -2871,9 +3078,13 @@ public partial class MainWindow : Window
                 // 파일 저장
                 ScreenCaptureUtility.SaveImageToFile(image, fullPath, settings.ImageQuality);
                 
-                // 정보 업데이트
-                captureInfo.SavedPath = fullPath;
-                captureInfo.IsSaved = true;
+                // 정보 업데이트 (UI 스레드에서 프로퍼티 변경 알림 보장)
+                string savedFullPath = fullPath;
+                Application.Current?.Dispatcher?.BeginInvoke(() =>
+                {
+                    captureInfo.SavedPath = savedFullPath;
+                    captureInfo.IsSaved = true;
+                });
             }
 
             if (string.IsNullOrEmpty(fullPath)) 
@@ -2897,7 +3108,7 @@ public partial class MainWindow : Window
             };
 
             long newId = DatabaseManager.Instance.InsertCapture(historyItem);
-            captureInfo.HistoryId = newId;
+            Application.Current?.Dispatcher?.BeginInvoke(() => captureInfo.HistoryId = newId);
 
             // [Hit & Run] 실시간 동기화 (히스토리 데이터 포함) + 락 해제
             _ = Task.Run(() =>
@@ -2906,17 +3117,18 @@ public partial class MainWindow : Window
                 DatabaseManager.Instance.RemoveLock();
             });
 
-
-
             // 열려있는 히스토리 창이 있으면 갱신
-            Application.Current.Dispatcher.Invoke(() =>
+            if (Application.Current?.Dispatcher != null && !Application.Current.Dispatcher.HasShutdownStarted)
             {
-                var historyWindow = Application.Current.Windows.OfType<HistoryWindow>().FirstOrDefault();
-                if (historyWindow != null)
+                Application.Current.Dispatcher.BeginInvoke(() =>
                 {
-                    historyWindow.LoadHistory();
-                }
-            });
+                    var historyWindow = Application.Current.Windows.OfType<HistoryWindow>().FirstOrDefault();
+                    if (historyWindow != null)
+                    {
+                        historyWindow.LoadHistory();
+                    }
+                });
+            }
         }
         catch (Exception ex)
         {
@@ -2958,8 +3170,11 @@ public partial class MainWindow : Window
             System.Diagnostics.Debug.WriteLine(errorMsg);
 
             // CustomMessageBox 사용
-            Application.Current.Dispatcher.Invoke(() => 
-                CatchCapture.CustomMessageBox.Show(errorMsg, errorTitle, MessageBoxButton.OK, MessageBoxImage.Error));
+            if (Application.Current?.Dispatcher != null && !Application.Current.Dispatcher.HasShutdownStarted)
+            {
+                Application.Current.Dispatcher.BeginInvoke(() => 
+                    CatchCapture.CustomMessageBox.Show(errorMsg, errorTitle, MessageBoxButton.OK, MessageBoxImage.Error));
+            }
         }
     }
 
@@ -3433,18 +3648,47 @@ public partial class MainWindow : Window
                     b.Child == grid) { currentBorder = b; break; }
             }
             if (currentBorder != null) {
+                int removedIndex = captures.IndexOf(captureImage);
+
                 // 히스토리 연동 삭제 (휴지통으로 이동)
                 if (captureImage.HistoryId.HasValue)
                 {
                     DatabaseManager.Instance.DeleteCapture(captureImage.HistoryId.Value, false);
                 }
 
+                if (currentBorder.Child is Grid g)
+                {
+                    foreach (var gc in g.Children)
+                    {
+                        if (gc is Image im) im.Source = null;
+                    }
+                }
+
                 CaptureListPanel.Children.Remove(currentBorder);
-                captures.Remove(captureImage);
-                UpdateCaptureItemIndexes();
+                captureImage.Dispose();
+                if (removedIndex >= 0)
+                {
+                    captures.RemoveAt(removedIndex);
+                    UpdateCaptureItemIndexes(removedIndex);
+                }
+                else
+                {
+                    captures.Remove(captureImage);
+                }
+
+                if (selectedBorder == currentBorder)
+                {
+                    selectedBorder = null;
+                    selectedIndex = -1;
+                }
+                else if (removedIndex >= 0 && selectedIndex > removedIndex)
+                {
+                    selectedIndex--;
+                }
+
                 UpdateCaptureCount();
                 UpdateButtonStates();
-                selectedBorder = null; selectedIndex = -1;
+                UpdateEmptyStateLogo();
             }
         };
 
@@ -3527,42 +3771,46 @@ public partial class MainWindow : Window
                 CatchCapture.Utilities.StickerWindow.Show("업로드 시작...");
 
                 string tempPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"manual_upload_{Guid.NewGuid()}.png");
-                
-                // 이미지 저장
-                using (var fileStream = new System.IO.FileStream(tempPath, System.IO.FileMode.Create))
+                try
                 {
-                    PngBitmapEncoder encoder = new PngBitmapEncoder();
-                    encoder.Frames.Add(BitmapFrame.Create(original));
-                    encoder.Save(fileStream);
-                }
+                    // 이미지 저장
+                    using (var fileStream = new System.IO.FileStream(tempPath, System.IO.FileMode.Create))
+                    {
+                        PngBitmapEncoder encoder = new PngBitmapEncoder();
+                        encoder.Frames.Add(BitmapFrame.Create(original));
+                        encoder.Save(fileStream);
+                    }
 
-                string? url = null;
-                if (settings.CloudProvider == "GoogleDrive")
-                {
-                    url = await GoogleDriveUploadProvider.Instance.UploadImageAsync(tempPath);
-                }
-                else if (settings.CloudProvider == "ImgBB")
-                {
-                    url = await ImgBBUploadProvider.Instance.UploadImageAsync(tempPath, settings.ImgBBApiKey);
-                }
-                else if (settings.CloudProvider == "Dropbox")
-                {
-                    url = await DropboxUploadProvider.Instance.UploadImageAsync(tempPath);
-                }
+                    string? url = null;
+                    if (settings.CloudProvider == "GoogleDrive")
+                    {
+                        url = await GoogleDriveUploadProvider.Instance.UploadImageAsync(tempPath);
+                    }
+                    else if (settings.CloudProvider == "ImgBB")
+                    {
+                        url = await ImgBBUploadProvider.Instance.UploadImageAsync(tempPath, settings.ImgBBApiKey);
+                    }
+                    else if (settings.CloudProvider == "Dropbox")
+                    {
+                        url = await DropboxUploadProvider.Instance.UploadImageAsync(tempPath);
+                    }
 
-                if (!string.IsNullOrEmpty(url))
-                {
-                    System.Windows.Clipboard.SetText(url);
-                    // 링크 주소를 함께 표시 (너무 길 경우 앞부분만 표시하거나 그대로 표시)
-                    string displayUrl = url.Length > 40 ? url.Substring(0, 37) + "..." : url;
-                    CatchCapture.Utilities.StickerWindow.Show($"링크 복사됨: {displayUrl}");
+                    if (!string.IsNullOrEmpty(url))
+                    {
+                        System.Windows.Clipboard.SetText(url);
+                        // 링크 주소를 함께 표시 (너무 길 경우 앞부분만 표시하거나 그대로 표시)
+                        string displayUrl = url.Length > 40 ? url.Substring(0, 37) + "..." : url;
+                        CatchCapture.Utilities.StickerWindow.Show($"링크 복사됨: {displayUrl}");
+                    }
+                    else
+                    {
+                        CatchCapture.Utilities.StickerWindow.Show("업로드에 실패했습니다.");
+                    }
                 }
-                else
+                finally
                 {
-                    CatchCapture.Utilities.StickerWindow.Show("업로드에 실패했습니다.");
+                    try { if (System.IO.File.Exists(tempPath)) System.IO.File.Delete(tempPath); } catch { }
                 }
-
-                if (System.IO.File.Exists(tempPath)) System.IO.File.Delete(tempPath);
             }
             catch (Exception ex)
             {
@@ -3732,20 +3980,37 @@ public partial class MainWindow : Window
 
                 // 2. Windows Share 대화상자 호출 (Windows 10 이상)
                 var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
-
-                // DataTransferManager 가져오기
                 var dataTransferManager = Windows.ApplicationModel.DataTransfer.DataTransferManagerInterop.GetForWindow(hwnd);
 
-                dataTransferManager.DataRequested += async (s, args) =>
+                Windows.Foundation.TypedEventHandler<Windows.ApplicationModel.DataTransfer.DataTransferManager, Windows.ApplicationModel.DataTransfer.DataRequestedEventArgs>? handler = null;
+                handler = async (s, args) =>
                 {
-                    var request = args.Request;
-                    request.Data.Properties.Title = LocalizationManager.GetString("ShareImageTitle");
-                    request.Data.Properties.Description = LocalizationManager.GetString("ShareImageDesc");
+                    if (handler != null)
+                    {
+                        try { s.DataRequested -= handler; } catch { }
+                    }
+                    var deferral = args.Request.GetDeferral();
+                    try
+                    {
+                        var request = args.Request;
+                        request.Data.Properties.Title = LocalizationManager.GetString("ShareImageTitle");
+                        request.Data.Properties.Description = LocalizationManager.GetString("ShareImageDesc");
 
-                    var storageFile = await Windows.Storage.StorageFile.GetFileFromPathAsync(tempPath);
-                    request.Data.SetStorageItems(new[] { storageFile });
-                    request.Data.SetBitmap(Windows.Storage.Streams.RandomAccessStreamReference.CreateFromFile(storageFile));
+                        var storageFile = await Windows.Storage.StorageFile.GetFileFromPathAsync(tempPath);
+                        request.Data.SetStorageItems(new[] { storageFile });
+                        request.Data.SetBitmap(Windows.Storage.Streams.RandomAccessStreamReference.CreateFromFile(storageFile));
+                    }
+                    finally
+                    {
+                        deferral.Complete();
+                        _ = Task.Run(async () =>
+                        {
+                            await Task.Delay(30000);
+                            try { if (System.IO.File.Exists(tempPath)) System.IO.File.Delete(tempPath); } catch { }
+                        });
+                    }
                 };
+                dataTransferManager.DataRequested += handler;
 
                 Windows.ApplicationModel.DataTransfer.DataTransferManagerInterop.ShowShareUIForWindow(hwnd);
             }
@@ -3838,25 +4103,9 @@ public partial class MainWindow : Window
         }
 
         // 비밀번호 잠금 확인
-    if (settings.IsNoteLockEnabled && !App.IsNoteAuthenticated && !string.IsNullOrEmpty(settings.NotePassword))
-    {
-        var lockWin = new NoteLockCheckWindow(settings.NotePassword, settings.NotePasswordHint);
-            
-            if (this.IsVisible)
-            {
-                lockWin.Owner = this;
-                lockWin.WindowStartupLocation = WindowStartupLocation.CenterOwner;
-            }
-            else
-            {
-                lockWin.WindowStartupLocation = WindowStartupLocation.CenterScreen;
-                lockWin.Topmost = true;
-            }
-
-            if (lockWin.ShowDialog() != true)
-            {
-                return;
-            }
+        if (!NoteLockCheckWindow.EnsureUnlocked(settings, this))
+        {
+            return;
         }
 
         // 내 노트 탐색기 열기 (독립 창으로 생성)
@@ -4062,14 +4311,9 @@ public partial class MainWindow : Window
             if (image != null)
             {
                 // 비밀번호 잠금 확인 (IsNoteLockEnabled가 활성화된 경우에만)
-                if (settings.IsNoteLockEnabled && !string.IsNullOrEmpty(settings.NotePassword) && !App.IsNoteAuthenticated)
+                if (!NoteLockCheckWindow.EnsureUnlocked(settings, this))
                 {
-                    var lockWin = new NoteLockCheckWindow(settings.NotePassword, settings.NotePasswordHint);
-                    lockWin.Owner = this;
-                    if (lockWin.ShowDialog() != true)
-                    {
-                        return;
-                    }
+                    return;
                 }
 
                 // [Fix] 기존에 열린 노트 입력창이 있는지 확인 (새 노트 작성 중인 창 우선)
@@ -4180,23 +4424,20 @@ public partial class MainWindow : Window
                 DatabaseManager.Instance.DeleteCapture(historyId, false);
             }
 
-            captures.RemoveAt(selectedIndex);
-            UpdateCaptureItemIndexes();
+            int deletedIndex = selectedIndex;
+            captures.RemoveAt(deletedIndex);
+            UpdateCaptureItemIndexes(deletedIndex);
             UpdateCaptureCount();
             UpdateButtonStates();
             selectedBorder = null;
             selectedIndex = -1;
 
             UpdateEmptyStateLogo();
-
-            // [메모리 최적화] 삭제 시 즉시 메모리 회수
-            GC.Collect(0, GCCollectionMode.Forced);
-            GC.WaitForPendingFinalizers();
         }
     }
 
     // 캡처 아이템 인덱스 업데이트
-    private void UpdateCaptureItemIndexes()
+    private void UpdateCaptureItemIndexes(int deletedIndex = -1)
     {
         for (int i = 0; i < CaptureListPanel.Children.Count; i++)
         {
@@ -4210,7 +4451,7 @@ public partial class MainWindow : Window
                 }
 
                 // 삭제된 아이템 이후의 인덱스는 1씩 감소
-                if (tagIndex > selectedIndex)
+                if (deletedIndex >= 0 && tagIndex > deletedIndex)
                 {
                     border.Tag = tagIndex - 1;
 
@@ -4382,35 +4623,6 @@ public partial class MainWindow : Window
 
 
 
-    // Windows 공유 기능
-    [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Auto)]
-    private static extern bool ShellExecuteEx(ref SHELLEXECUTEINFO lpExecInfo);
-
-    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Auto)]
-    private struct SHELLEXECUTEINFO
-    {
-        public int cbSize;
-        public uint fMask;
-        public IntPtr hwnd;
-        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPTStr)]
-        public string lpVerb;
-        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPTStr)]
-        public string lpFile;
-        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPTStr)]
-        public string lpParameters;
-        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPTStr)]
-        public string lpDirectory;
-        public int nShow;
-        public IntPtr hInstApp;
-        public IntPtr lpIDList;
-        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPTStr)]
-        public string lpClass;
-        public IntPtr hkeyClass;
-        public uint dwHotKey;
-        public IntPtr hIcon;
-        public IntPtr hProcess;
-    }
-
     private void RegisterGlobalHotkeys()
     {
         try
@@ -4522,6 +4734,8 @@ public partial class MainWindow : Window
             UnregisterHotKey(hwnd, HOTKEY_ID_TRAY);
             UnregisterHotKey(hwnd, HOTKEY_ID_OPENEDITOR);
             UnregisterHotKey(hwnd, HOTKEY_ID_OPENNOTE);
+            UnregisterHotKey(hwnd, HOTKEY_ID_EDGECAPTURE);
+            UnregisterHotKey(hwnd, HOTKEY_ID_DELAY);
 
             hwndSource?.RemoveHook(HwndHook);
         }
@@ -4538,17 +4752,16 @@ public partial class MainWindow : Window
         if (hotkey.Shift) modifiers |= 0x0004; // MOD_SHIFT
         if (hotkey.Win) modifiers |= 0x0008; // MOD_WIN
 
-        // 키 변환
+        // 키 변환 (영문자, F1~F24, Space/Tab/Oem 등 전체 WPF Key 지원)
         if (!string.IsNullOrEmpty(hotkey.Key))
         {
-            if (hotkey.Key.Length == 1)
+            if (Enum.TryParse<System.Windows.Input.Key>(hotkey.Key, ignoreCase: true, out var wpfKey) && wpfKey != System.Windows.Input.Key.None)
+            {
+                key = (uint)System.Windows.Input.KeyInterop.VirtualKeyFromKey(wpfKey);
+            }
+            else if (hotkey.Key.Length == 1)
             {
                 key = (uint)char.ToUpper(hotkey.Key[0]);
-            }
-            else if (hotkey.Key.StartsWith("F", StringComparison.OrdinalIgnoreCase) &&
-                    int.TryParse(hotkey.Key.Substring(1), out int fNum) && fNum >= 1 && fNum <= 12)
-            {
-                key = (uint)(0x70 + fNum - 1); // VK_F1 = 0x70
             }
         }
 
@@ -4764,9 +4977,7 @@ public partial class MainWindow : Window
         if (!this.IsActive) return;
 
         // 이미 진행 중인 백그라운드 작업이 있다면 스킵
-        if (isPreloading) return;
-
-        isPreloading = true;
+        if (System.Threading.Interlocked.CompareExchange(ref _isPreloadingFlag, 1, 0) != 0) return;
 
         // 백그라운드 스레드에서 캡처 수행
         System.Threading.Tasks.Task.Run(() =>
@@ -4778,16 +4989,21 @@ public partial class MainWindow : Window
                 newScreenshot.Freeze(); // 다른 스레드에서 접근 가능하도록 Freeze
 
                 // UI 스레드에서 캐시 업데이트
-                Dispatcher.BeginInvoke(new Action(() =>
+                if (!Dispatcher.HasShutdownStarted)
                 {
-                    cachedScreenshotRef = new WeakReference<BitmapSource>(newScreenshot);
-                    lastScreenshotTime = DateTime.Now;
-                    isPreloading = false;
-                }), System.Windows.Threading.DispatcherPriority.Background);
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        cachedScreenshotRef = new WeakReference<BitmapSource>(newScreenshot);
+                        lastScreenshotTime = DateTime.Now;
+                    }), System.Windows.Threading.DispatcherPriority.Background);
+                }
             }
             catch
             {
-                isPreloading = false;
+            }
+            finally
+            {
+                System.Threading.Interlocked.Exchange(ref _isPreloadingFlag, 0);
             }
         });
     }
@@ -5260,8 +5476,22 @@ public partial class MainWindow : Window
         });
     }
 
+    private void OnSystemEnvironmentReset(object? sender, EventArgs e)
+    {
+        _lastCaptureActivityTime = DateTime.MinValue;
+        preloadedScreenshotRef = null;
+        cachedScreenshotRef = null;
+    }
+
     protected override void OnClosed(EventArgs e)
     {
+        try
+        {
+            Microsoft.Win32.SystemEvents.PowerModeChanged -= OnSystemEnvironmentReset;
+            Microsoft.Win32.SystemEvents.SessionSwitch -= OnSystemEnvironmentReset;
+            Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnSystemEnvironmentReset;
+        }
+        catch { }
         CleanupMainWindowResources();
         base.OnClosed(e);
     }
@@ -5270,8 +5500,14 @@ public partial class MainWindow : Window
     {
         try
         {
-            // 전역 핫키 해제
+            // 전역 핫키 및 저수준 키보드 훅 해제
             UnregisterGlobalHotkeys();
+            UninstallKeyboardHook();
+            if (_f1HookID != IntPtr.Zero)
+            {
+                UnhookWindowsHookEx(_f1HookID);
+                _f1HookID = IntPtr.Zero;
+            }
 
             // 간편 모드 창 정리
             if (simpleModeWindow != null)
@@ -5295,18 +5531,11 @@ public partial class MainWindow : Window
             this.StateChanged -= MainWindow_StateChanged;
             this.Activated -= MainWindow_Activated;
             this.KeyDown -= MainWindow_KeyDown;
+            this.PreviewKeyDown -= MainWindow_PreviewKeyDown;
 
-            // 언어 변경 이벤트 해제
+            // 정적 이벤트 해제
             LocalizationManager.LanguageChanged -= MainWindow_LanguageChanged;
-
-            // 강제 가비지 컬렉션으로 메모리 누수 방지
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
-            
-            // [자동 백업] 앱 종료 시 백업 생성 (최대 20ms 소요)
-            // 비동기 Task를 동기적으로 대기하여 프로세스 종료 전 완료 보장
-            DatabaseManager.Instance.CreateBackup().Wait(1000); // 최대 1초 대기
+            Settings.SettingsChanged -= OnSettingsChanged;
         }
         catch { /* 정리 중 오류 무시 */ }
     }
@@ -5351,12 +5580,14 @@ public partial class MainWindow : Window
                     EmptyStateActionPanel.Orientation = Orientation.Horizontal;
                     BigOpenNoteButton.Margin = new Thickness(10, 0, 10, 0);
                     BigHistoryButton.Margin = new Thickness(10, 0, 10, 0);
+                    if (BigCatchNoteButton != null) BigCatchNoteButton.Margin = new Thickness(10, 0, 10, 0);
                 }
                 else
                 {
                     EmptyStateActionPanel.Orientation = Orientation.Vertical;
                     BigOpenNoteButton.Margin = new Thickness(0, 5, 0, 5);
                     BigHistoryButton.Margin = new Thickness(0, 5, 0, 5);
+                    if (BigCatchNoteButton != null) BigCatchNoteButton.Margin = new Thickness(0, 5, 0, 5);
                 }
             }
         }
@@ -5596,7 +5827,7 @@ public partial class MainWindow : Window
                         {
                             if (panel.VerticalAlignment == VerticalAlignment.Top)
                             {
-                                // 버튼 순서: 구글, 공유, 저장, 삭제
+                                // 버튼 순서: 구글, 링크, 공유, 저장, 삭제
                                 int btnIndex = 0;
                                 foreach (UIElement panelChild in panel.Children)
                                 {
@@ -5607,13 +5838,16 @@ public partial class MainWindow : Window
                                             case 0: // Google
                                                 btn.ToolTip = LocalizationManager.GetString("GoogleSearch");
                                                 break;
-                                            case 1: // Share (Step 2에서 추가됨)
-                                                btn.ToolTip = LocalizationManager.GetString("Share");
+                                            case 1: // Link
+                                                btn.ToolTip = LocalizationManager.GetString("CreateImageLink");
                                                 break;
-                                            case 2: // Save
-                                                btn.ToolTip = LocalizationManager.GetString("Save");
+                                            case 2: // Share
+                                                btn.ToolTip = LocalizationManager.GetString("ShareImageTitle");
                                                 break;
-                                            case 3: // Delete
+                                            case 3: // Save
+                                                btn.ToolTip = LocalizationManager.GetString("ImageSaveTitle");
+                                                break;
+                                            case 4: // Delete
                                                 btn.ToolTip = LocalizationManager.GetString("Delete");
                                                 break;
                                         }
@@ -5693,6 +5927,11 @@ public partial class MainWindow : Window
         {
             SetButtonText(BigHistoryButton, LocalizationManager.GetString("History"));
             BigHistoryButton.ToolTip = LocalizationManager.GetString("OpenHistory");
+        }
+        if (BigCatchNoteButton != null)
+        {
+            SetButtonText(BigCatchNoteButton, LocalizationManager.GetString("CatchNote"));
+            BigCatchNoteButton.ToolTip = LocalizationManager.GetString("CatchNoteStoreTooltip");
         }
 
         // Delay Capture UI Update
@@ -5988,17 +6227,23 @@ public partial class MainWindow : Window
             // Calculate diff from baseline (13)
             int diff = _baselineMenuCount - currentCount;
 
-            // Calculate target height
+            // Calculate target height and clamp to active monitor WorkArea so small laptops fit cleanly
             double targetHeight = _baseMainWindowHeight - (diff * ButtonVerticalStep);
 
-            // Safety clamp
+            var wa = DisplayCoordinateHelper.GetMonitorWorkAreaDip(this);
+            double maxFitHeight = Math.Max(400, Math.Floor(wa.Height * 0.94));
+            if (targetHeight > maxFitHeight) targetHeight = maxFitHeight;
             if (targetHeight < 400) targetHeight = 400;
 
-            // Apply
+            // Apply (MinHeight는 스크롤 가능하도록 460 이하로 유지)
             if (!double.IsNaN(targetHeight) && targetHeight > 0)
             {
-                this.MinHeight = targetHeight;
+                this.MinHeight = Math.Min(460, targetHeight);
                 this.Height = targetHeight;
+                if (this.Top + this.Height > wa.Bottom)
+                {
+                    this.Top = Math.Max(wa.Top, wa.Top + (wa.Height - this.Height) / 2.0);
+                }
             }
         }
         catch { }
@@ -6463,12 +6708,7 @@ public partial class MainWindow : Window
             if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return;
 
             // 비밀번호 잠금 확인
-            if (!string.IsNullOrEmpty(settings.NotePassword) && !App.IsNoteAuthenticated)
-            {
-                var lockWin = new NoteLockCheckWindow(settings.NotePassword, settings.NotePasswordHint);
-                lockWin.Owner = this;
-                if (lockWin.ShowDialog() != true) return;
-            }
+            if (!NoteLockCheckWindow.EnsureUnlocked(settings, this)) return;
 
             // [Fix] 기존에 열린 노트 입력창이 있는지 확인 (새 노트 작성 중인 창 우선)
             var openNoteWin = Application.Current.Windows.OfType<NoteInputWindow>().FirstOrDefault(w => !w.IsEditMode);

@@ -15,7 +15,10 @@ namespace CatchCapture.Utilities
     public class CaptureSelectionOverlay : IDisposable
     {
         private readonly Canvas _canvas;
-        private readonly GeometryGroup _overlayGeometryGroup;
+        private GeometryGroup _overlayGeometryGroup;
+        private RectangleGeometry? _fullScreenGeometry;
+        private double _virtualWidth = SystemParameters.VirtualScreenWidth;
+        private double _virtualHeight = SystemParameters.VirtualScreenHeight;
         
         // 시각적 요소
         private Rectangle? _selectionRectangle;
@@ -70,17 +73,16 @@ namespace CatchCapture.Utilities
         {
             var settings = Settings.Load();
 
-            // 전체 화면 어둡게 처리
-            double vWidth = SystemParameters.VirtualScreenWidth;
-            double vHeight = SystemParameters.VirtualScreenHeight;
+            // 전체 화면 어둡게 처리 (실제 캔버스 크기 우선 사용하여 혼합 DPI 듀얼모니터 불일치 방지)
+            _virtualWidth = (!double.IsNaN(_canvas.Width) && _canvas.Width > 0) ? _canvas.Width : SystemParameters.VirtualScreenWidth;
+            _virtualHeight = (!double.IsNaN(_canvas.Height) && _canvas.Height > 0) ? _canvas.Height : SystemParameters.VirtualScreenHeight;
 
-            var fullScreenGeometry = new RectangleGeometry(new Rect(0, 0, vWidth, vHeight));
-            if (fullScreenGeometry.CanFreeze) fullScreenGeometry.Freeze();
+            _fullScreenGeometry = new RectangleGeometry(new Rect(0, 0, _virtualWidth, _virtualHeight));
             
             // 구멍이 뚫릴 영역 (초기엔 0)
             _selectionGeometry = new RectangleGeometry(new Rect(0, 0, 0, 0));
 
-            _overlayGeometryGroup.Children.Add(fullScreenGeometry);
+            _overlayGeometryGroup.Children.Add(_fullScreenGeometry);
             _overlayGeometryGroup.Children.Add(_selectionGeometry);
 
             Color overlayColor;
@@ -97,10 +99,7 @@ namespace CatchCapture.Utilities
             
             // 렌더링 최적화
             if (_overlayPath.Fill is SolidColorBrush sb && sb.CanFreeze) sb.Freeze();
-            RenderOptions.SetCachingHint(_overlayPath, CachingHint.Cache);
-            RenderOptions.SetCacheInvalidationThresholdMinimum(_overlayPath, 0.5);
-            RenderOptions.SetCacheInvalidationThresholdMaximum(_overlayPath, 2.0);
-            // BitmapCache 제거 (장시간 백그라운드 방치/디스플레이 끄기/D3D surface lost 후 UI 투명 굳음 버그 방지)
+            // BitmapCache / CachingHint 제거 (장시간 백그라운드 방치/디스플레이 끄기/D3D surface lost 후 UI 투명 굳음 버그 방지)
             _overlayPath.CacheMode = null;
 
             _canvas.Children.Add(_overlayPath);
@@ -325,7 +324,7 @@ namespace CatchCapture.Utilities
                 double imTop = rect.Bottom - estHeight; // 위로 올라와서 바닥 맞춤
 
                 // 화면 오른쪽 경계 체크
-                if (imLeft + estWidth > SystemParameters.VirtualScreenWidth)
+                if (imLeft + estWidth > _virtualWidth)
                 {
                     // 오른쪽 공간 없으면 사각형 안쪽 우측 하단으로
                     imLeft = rect.Right - estWidth - 5;
@@ -415,9 +414,26 @@ namespace CatchCapture.Utilities
         /// <summary>
         /// 어두운 배경 오버레이의 가시성 설정
         /// </summary>
+        public void UpdateVirtualBounds(double width, double height)
+        {
+            if (width <= 0 || height <= 0) return;
+            _virtualWidth = width;
+            _virtualHeight = height;
+            if (_fullScreenGeometry != null)
+            {
+                _fullScreenGeometry.Rect = new Rect(0, 0, width, height);
+            }
+        }
+
         public void SetOverlayVisibility(Visibility visibility)
         {
-            if (_overlayPath != null) _overlayPath.Visibility = visibility;
+            if (_overlayPath != null)
+            {
+                EnsureUIElementsAttached();
+                _overlayPath.Opacity = 1.0;
+                _overlayPath.Visibility = visibility;
+                Panel.SetZIndex(_overlayPath, 1000);
+            }
         }
 
         /// <summary>
@@ -527,7 +543,7 @@ namespace CatchCapture.Utilities
                         double top = rect.Bottom - containerHeight; // 사각형 바닥 라인에 맞춤 (Bottom Alignment)
 
                         // 화면 오른쪽 경계 체크
-                        if (left + containerWidth > SystemParameters.VirtualScreenWidth)
+                        if (left + containerWidth > _virtualWidth)
                         {
                             // 오른쪽에 공간 없으면 -> 안쪽 우측 하단으로 이동
                             left = rect.Right - containerWidth - 8;
@@ -535,9 +551,9 @@ namespace CatchCapture.Utilities
                         }
 
                          // 화면 아래쪽 경계 체크 (혹시 container가 짤리면 위로 올림)
-                        if (top + containerHeight > SystemParameters.VirtualScreenHeight)
+                        if (top + containerHeight > _virtualHeight)
                         {
-                            top = SystemParameters.VirtualScreenHeight - containerHeight - 5;
+                            top = _virtualHeight - containerHeight - 5;
                         }
                         // 화면 왼쪽 경계 체크
                         if (left < 0) left = 5;
@@ -560,7 +576,13 @@ namespace CatchCapture.Utilities
         public void Dispose()
         {
             CompositionTarget.Rendering -= CompositionTarget_Rendering;
-            // 필요한 경우 UI 요소 제거 로직 추가
+            try
+            {
+                if (_overlayPath != null) _canvas.Children.Remove(_overlayPath);
+                if (_selectionRectangle != null) _canvas.Children.Remove(_selectionRectangle);
+                if (_sizeInfoContainer != null) _canvas.Children.Remove(_sizeInfoContainer);
+            }
+            catch { }
         }
     }
 }

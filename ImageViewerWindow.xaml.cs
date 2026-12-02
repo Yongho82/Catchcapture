@@ -26,7 +26,18 @@ namespace CatchCapture
 
             this.KeyDown += (s, e) => { if (e.Key == Key.Escape) Close(); };
 
-            CatchCapture.Resources.LocalizationManager.LanguageChanged += (s, e) => UpdateUIText();
+            CatchCapture.Resources.LocalizationManager.LanguageChanged += OnLanguageChanged;
+        }
+
+        private void OnLanguageChanged(object? sender, EventArgs e)
+        {
+            Dispatcher.BeginInvoke(new Action(UpdateUIText));
+        }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            CatchCapture.Resources.LocalizationManager.LanguageChanged -= OnLanguageChanged;
+            base.OnClosed(e);
         }
 
         private void UpdateUIText()

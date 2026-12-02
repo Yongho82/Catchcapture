@@ -57,15 +57,30 @@ namespace CatchCapture.Utilities
         /// </summary>
         public static void FixMaximizedWindow(Window window)
         {
-            window.SourceInitialized += (s, e) =>
+            void OnSourceInitialized(object? s, EventArgs e)
             {
                 IntPtr handle = new WindowInteropHelper(window).Handle;
-                HwndSource source = HwndSource.FromHwnd(handle);
+                if (handle == IntPtr.Zero) return;
+                HwndSource? source = HwndSource.FromHwnd(handle);
                 if (source != null)
                 {
                     source.AddHook(WindowProc);
+                    window.Closed += OnClosed;
                 }
-            };
+            }
+
+            void OnClosed(object? s, EventArgs e)
+            {
+                window.SourceInitialized -= OnSourceInitialized;
+                window.Closed -= OnClosed;
+                IntPtr handle = new WindowInteropHelper(window).Handle;
+                if (handle != IntPtr.Zero)
+                {
+                    HwndSource.FromHwnd(handle)?.RemoveHook(WindowProc);
+                }
+            }
+
+            window.SourceInitialized += OnSourceInitialized;
         }
 
         private static IntPtr WindowProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)

@@ -234,7 +234,7 @@ namespace CatchCapture.Utilities
                 {
                     try 
                     {
-                        var process = System.Diagnostics.Process.GetProcessById((int)processId);
+                        using var process = System.Diagnostics.Process.GetProcessById((int)processId);
                         appName = process.ProcessName;
                     }
                     catch (Win32Exception) 
@@ -875,6 +875,32 @@ namespace CatchCapture.Utilities
             }
         }
 
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteObject(IntPtr hObject);
+
+        /// <summary>
+        /// Converts a System.Drawing.Icon to a frozen WPF BitmapSource while freeing both the temporary Bitmap and HBITMAP.
+        /// </summary>
+        public static BitmapSource CreateBitmapSourceFromIcon(Icon icon, int width, int height)
+        {
+            using var bmp = icon.ToBitmap();
+            IntPtr hBitmap = bmp.GetHbitmap();
+            try
+            {
+                var source = System.Windows.Interop.Imaging.CreateBitmapSourceFromHBitmap(
+                    hBitmap,
+                    IntPtr.Zero,
+                    Int32Rect.Empty,
+                    BitmapSizeOptions.FromWidthAndHeight(width, height));
+                source.Freeze();
+                return source;
+            }
+            finally
+            {
+                DeleteObject(hBitmap);
+            }
+        }
+
         public static Bitmap ConvertBitmapSourceToBitmap(BitmapSource bitmapSource)
         {
             using (MemoryStream outStream = new MemoryStream())
@@ -882,9 +908,11 @@ namespace CatchCapture.Utilities
                 BitmapEncoder encoder = new PngBitmapEncoder();
                 encoder.Frames.Add(BitmapFrame.Create(bitmapSource));
                 encoder.Save(outStream);
-                outStream.Flush();
+                outStream.Position = 0;
 
-                return new Bitmap(outStream);
+                // Stream 종료 후에도 안전하게 사용할 수 있도록 독립 Bitmap 복사본 반환
+                using var temp = new Bitmap(outStream);
+                return new Bitmap(temp);
             }
         }
 

@@ -121,7 +121,7 @@ namespace CatchCapture
                     DatabaseManager.Instance.CleanupTrash(retentionDays);
                 }
                 
-                CatchCapture.Resources.LocalizationManager.LanguageChanged += (s, e) => UpdateUIText();
+                CatchCapture.Resources.LocalizationManager.LanguageChanged += OnLanguageChanged;
             }
             catch (Exception ex)
             {
@@ -140,6 +140,8 @@ namespace CatchCapture
                     this.Width = settings.NoteExplorerWidth;
                 if (settings.NoteExplorerHeight > 0)
                     this.Height = settings.NoteExplorerHeight;
+
+                DisplayCoordinateHelper.FitWindowToMonitorWorkArea(this, 0.94, 0.94);
                 
                 // Restore window position
                 /* [Fix] Disabled to always center on primary screen
@@ -287,8 +289,14 @@ namespace CatchCapture
             InitializeTips(); // Reload tips for current language
         }
 
+        private void OnLanguageChanged(object? sender, EventArgs e)
+        {
+            Dispatcher.BeginInvoke(new Action(UpdateUIText));
+        }
+
         protected override void OnClosed(EventArgs e)
         {
+            CatchCapture.Resources.LocalizationManager.LanguageChanged -= OnLanguageChanged;
             base.OnClosed(e);
             SaveWindowState();
             Instance = null;
@@ -483,8 +491,19 @@ namespace CatchCapture
             }
         }
 
-        private string BuildWhereClause(string filter, string? tag, string? search, out string joinSql)
+        private string GetValidatedSortOrder()
         {
+            return _currentSortOrder switch
+            {
+                "Title ASC" or "n.Title ASC" => "n.Title ASC",
+                "CreatedAt DESC" or "n.CreatedAt DESC" => "n.CreatedAt DESC",
+                _ => "n.UpdatedAt DESC"
+            };
+        }
+
+        private string BuildWhereClause(string filter, string? tag, string? search, out string joinSql, out long? categoryIdParam)
+        {
+            categoryIdParam = null;
             List<string> wheres = new List<string>();
             if (filter == "Trash") wheres.Add("n.Status = 1");
             else
@@ -495,7 +514,11 @@ namespace CatchCapture
                 else if (filter == "Recent30Days") wheres.Add("n.CreatedAt >= date('now', 'localtime', '-30 days')");
                 else if (filter == "Recent3Months") wheres.Add("n.CreatedAt >= date('now', 'localtime', '-3 months')");
                 else if (filter == "Recent6Months") wheres.Add("n.CreatedAt >= date('now', 'localtime', '-6 months')");
-                else if (filter.StartsWith("Category:")) wheres.Add("n.CategoryId = " + filter.Split(':')[1]);
+                else if (filter.StartsWith("Category:") && long.TryParse(filter.Substring("Category:".Length), out long parsedCatId))
+                {
+                    categoryIdParam = parsedCatId;
+                    wheres.Add("n.CategoryId = $categoryId");
+                }
                 else if (filter == "Default") wheres.Add("n.CategoryId = 1");
             }
 
@@ -530,9 +553,8 @@ namespace CatchCapture
                 else if (filter == "Recent3Months") TxtStatusInfo.Text = string.Format(CatchCapture.Resources.LocalizationManager.GetString("RecentRecordsFormat"), CatchCapture.Resources.LocalizationManager.GetString("Recent3Months"));
                 else if (filter == "Recent6Months") TxtStatusInfo.Text = string.Format(CatchCapture.Resources.LocalizationManager.GetString("RecentRecordsFormat"), CatchCapture.Resources.LocalizationManager.GetString("Recent6Months"));
                 else if (filter == "Trash") TxtStatusInfo.Text = CatchCapture.Resources.LocalizationManager.GetString("TrashRecords");
-                else if (filter.StartsWith("Category:"))
+                else if (filter.StartsWith("Category:") && long.TryParse(filter.Substring("Category:".Length), out long catId))
                 {
-                    long catId = long.Parse(filter.Split(':')[1]);
                     var cat = DatabaseManager.Instance.GetCategory(catId);
                     TxtStatusInfo.Text = string.Format(CatchCapture.Resources.LocalizationManager.GetString("GroupLabel"), cat?.Name ?? CatchCapture.Resources.LocalizationManager.GetString("Unknown"));
                 }
@@ -546,17 +568,16 @@ namespace CatchCapture
 
                 UpdateBottomTipBar();
 
+                string sortOrder = GetValidatedSortOrder();
                 var result = await Task.Run(() =>
                 {
                     var notesList = new List<NoteViewModel>();
                     int total = 0;
                     string imgDir = DatabaseManager.Instance.GetImageFolderPath();
 
-                    using (var connection = new SqliteConnection($"Data Source={DatabaseManager.Instance.DbFilePath}"))
+                    using (var connection = DatabaseManager.Instance.CreateNoteConnection())
                     {
-                        connection.Open();
-
-                        string whereClause = BuildWhereClause(filter, tag, search, out string joinSql);
+                        string whereClause = BuildWhereClause(filter, tag, search, out string joinSql, out long? categoryIdParam);
                         
                         // 1. Get Total Count
                         string countSql = $@"SELECT COUNT(DISTINCT n.Id) FROM Notes n {joinSql} {whereClause}";
@@ -564,6 +585,7 @@ namespace CatchCapture
                         {
                             if (!string.IsNullOrEmpty(tag)) command.Parameters.AddWithValue("$tag", tag);
                             if (!string.IsNullOrEmpty(search)) command.Parameters.AddWithValue("$search", $"%{search}%");
+                            if (categoryIdParam.HasValue) command.Parameters.AddWithValue("$categoryId", categoryIdParam.Value);
                             total = Convert.ToInt32(command.ExecuteScalar());
                         }
 
@@ -577,13 +599,14 @@ namespace CatchCapture
                             LEFT JOIN Categories c ON n.CategoryId = c.Id
                             {joinSql}
                             {whereClause}
-                            ORDER BY n.IsPinned DESC, {_currentSortOrder}
+                            ORDER BY n.IsPinned DESC, {sortOrder}
                             LIMIT $limit OFFSET $offset";
 
                         using (var command = new SqliteCommand(sql, connection))
                         {
                             if (!string.IsNullOrEmpty(tag)) command.Parameters.AddWithValue("$tag", tag);
                             if (!string.IsNullOrEmpty(search)) command.Parameters.AddWithValue("$search", $"%{search}%");
+                            if (categoryIdParam.HasValue) command.Parameters.AddWithValue("$categoryId", categoryIdParam.Value);
                             command.Parameters.AddWithValue("$limit", PAGE_SIZE);
                             command.Parameters.AddWithValue("$offset", (page - 1) * PAGE_SIZE);
 
@@ -622,7 +645,16 @@ namespace CatchCapture
                         if (notesList.Count > 0)
                         {
                             var noteIds = notesList.Select(n => n.Id).ToList();
-                            string idList = string.Join(",", noteIds);
+                            var paramNames = noteIds.Select((_, idx) => $"$nid{idx}").ToList();
+                            string idParamClause = string.Join(",", paramNames);
+
+                            void AddIdParams(SqliteCommand cmd)
+                            {
+                                for (int i = 0; i < noteIds.Count; i++)
+                                {
+                                    cmd.Parameters.AddWithValue(paramNames[i], noteIds[i]);
+                                }
+                            }
 
                             // Images (also store paths)
                             var imagesDict = new Dictionary<long, List<BitmapSource>>();
@@ -630,18 +662,19 @@ namespace CatchCapture
                             
                             // [최적화 1] DB에서 메타데이터만 먼저 빠르게 로드
                             var pendingImages = new List<(long NoteId, string FileName)>();
-                            string imgSql = $"SELECT NoteId, FilePath FROM NoteImages WHERE NoteId IN ({idList}) ORDER BY OrderIndex ASC";
+                            string imgSql = $"SELECT NoteId, FilePath FROM NoteImages WHERE NoteId IN ({idParamClause}) ORDER BY OrderIndex ASC";
                             using (var cmd = new SqliteCommand(imgSql, connection))
-                            using (var reader = cmd.ExecuteReader())
                             {
-                                while (reader.Read())
+                                AddIdParams(cmd);
+                                using (var reader = cmd.ExecuteReader())
                                 {
-                                    pendingImages.Add((reader.GetInt64(0), reader.GetString(1)));
+                                    while (reader.Read())
+                                    {
+                                        pendingImages.Add((reader.GetInt64(0), reader.GetString(1)));
+                                    }
                                 }
                             }
 
-                            // [최적화 2] 이미지 파일 로딩을 병렬 처리 (클라우드 환경에서 매우 효과적)
-                            // 동시성 제어를 위해 lock 사용
                             // [최적화 2] 이미지 경로만 수집 (로딩은 NoteViewModel에서 Lazy Async 처리)
                             foreach (var item in pendingImages)
                             {
@@ -655,42 +688,48 @@ namespace CatchCapture
 
                             // Tags
                             var tagsDict = new Dictionary<long, List<string>>();
-                            string tagBatchSql = $@"SELECT nt.NoteId, t.Name FROM NoteTags nt JOIN Tags t ON nt.TagId = t.Id WHERE nt.NoteId IN ({idList})";
+                            string tagBatchSql = $@"SELECT nt.NoteId, t.Name FROM NoteTags nt JOIN Tags t ON nt.TagId = t.Id WHERE nt.NoteId IN ({idParamClause})";
                             using (var cmd = new SqliteCommand(tagBatchSql, connection))
-                            using (var reader = cmd.ExecuteReader())
                             {
-                                while (reader.Read())
+                                AddIdParams(cmd);
+                                using (var reader = cmd.ExecuteReader())
                                 {
-                                    long nid = reader.GetInt64(0);
-                                    string tname = reader.GetString(1);
-                                    if (!tagsDict.ContainsKey(nid)) tagsDict[nid] = new List<string>();
-                                    tagsDict[nid].Add(tname);
+                                    while (reader.Read())
+                                    {
+                                        long nid = reader.GetInt64(0);
+                                        string tname = reader.GetString(1);
+                                        if (!tagsDict.ContainsKey(nid)) tagsDict[nid] = new List<string>();
+                                        tagsDict[nid].Add(tname);
+                                    }
                                 }
                             }
 
                             // Attachments
                             var attachDict = new Dictionary<long, List<NoteAttachment>>();
-                            string attBatchSql = $"SELECT Id, NoteId, FilePath, OriginalName, FileType FROM NoteAttachments WHERE NoteId IN ({idList})";
+                            string attBatchSql = $"SELECT Id, NoteId, FilePath, OriginalName, FileType FROM NoteAttachments WHERE NoteId IN ({idParamClause})";
                             using (var cmd = new SqliteCommand(attBatchSql, connection))
-                            using (var reader = cmd.ExecuteReader())
                             {
-                                while (reader.Read())
+                                AddIdParams(cmd);
+                                using (var reader = cmd.ExecuteReader())
                                 {
-                                    long attId = reader.GetInt64(0);
-                                    long nid = reader.GetInt64(1);
-                                    string filePath = reader.GetString(2);
-                                    string originalName = reader.GetString(3);
-                                    string fileType = reader.IsDBNull(4) ? "" : reader.GetString(4);
-
-                                    if (!attachDict.ContainsKey(nid)) attachDict[nid] = new List<NoteAttachment>();
-                                    attachDict[nid].Add(new NoteAttachment
+                                    while (reader.Read())
                                     {
-                                        Id = attId,
-                                        NoteId = nid,
-                                        FilePath = filePath,
-                                        OriginalName = originalName,
-                                        FileType = fileType
-                                    });
+                                        long attId = reader.GetInt64(0);
+                                        long nid = reader.GetInt64(1);
+                                        string filePath = reader.GetString(2);
+                                        string originalName = reader.GetString(3);
+                                        string fileType = reader.IsDBNull(4) ? "" : reader.GetString(4);
+
+                                        if (!attachDict.ContainsKey(nid)) attachDict[nid] = new List<NoteAttachment>();
+                                        attachDict[nid].Add(new NoteAttachment
+                                        {
+                                            Id = attId,
+                                            NoteId = nid,
+                                            FilePath = filePath,
+                                            OriginalName = originalName,
+                                            FileType = fileType
+                                        });
+                                    }
                                 }
                             }
 
@@ -700,8 +739,8 @@ namespace CatchCapture
                                 if (imagePathsDict.ContainsKey(n.Id)) n.ImageFilePaths = imagePathsDict[n.Id];
                                 // n.Thumbnail = n.Images?.FirstOrDefault(); // Handled by Lazy Loading property
                                 
-                                // [Fix] Fallback: If no thumbnail found in DB, try to extract from XAML
-                                if (n.Thumbnail == null && !string.IsNullOrEmpty(n.ContentXaml))
+                                // [Fix] Fallback: If no thumbnail path found in DB, try to extract from XAML
+                                if ((n.ImageFilePaths == null || n.ImageFilePaths.Count == 0) && !string.IsNullOrEmpty(n.ContentXaml))
                                 {
                                     try
                                     {
@@ -952,7 +991,7 @@ namespace CatchCapture
                             return $@"Source=""{fullPath}""";
                         });
 
-                        var flowDocument = (FlowDocument)System.Windows.Markup.XamlReader.Parse(correctedXaml);
+                        var flowDocument = SafeXamlHelper.ParseFlowDocument(correctedXaml);
                         flowDocument.PagePadding = new Thickness(0, 0, 10, 0); // Add slight right padding for scrollbar
                         flowDocument.PageWidth = double.NaN; // Allow auto-width
                         flowDocument.FontFamily = new FontFamily("Malgun Gothic, Segoe UI");
@@ -1276,107 +1315,97 @@ namespace CatchCapture
         {
             try
             {
-                using (var connection = new SqliteConnection($"Data Source={DatabaseManager.Instance.DbFilePath}"))
+                var filesToDelete = new List<(bool IsImage, string RelativePath, string FullPath)>();
+                string imgDir = DatabaseManager.Instance.GetImageFolderPath();
+                string attachDir = DatabaseManager.Instance.GetAttachmentsFolderPath();
+                bool hardDeleted = false;
+
+                using (var connection = DatabaseManager.Instance.CreateNoteConnection())
                 {
-                    connection.Open();
-                    // Soft delete: Update status to 1 (Trash)
-                    string checkStatusSql = "SELECT Status FROM Notes WHERE Id = $id";
-                    long status = 0;
-                    using (var cmd = new SqliteCommand(checkStatusSql, connection))
+                    using (var transaction = connection.BeginTransaction())
                     {
-                        cmd.Parameters.AddWithValue("$id", noteId);
-                        var result = cmd.ExecuteScalar();
-                        status = result != null ? (long)result : 0L;
+                        string checkStatusSql = "SELECT Status FROM Notes WHERE Id = $id";
+                        long status = 0;
+                        using (var cmd = new SqliteCommand(checkStatusSql, connection, transaction))
+                        {
+                            cmd.Parameters.AddWithValue("$id", noteId);
+                            var result = cmd.ExecuteScalar();
+                            status = result != null ? (long)result : 0L;
+                        }
+
+                        if (status == 1)
+                        {
+                            hardDeleted = true;
+                            using (var cmd = new SqliteCommand("SELECT FilePath FROM NoteImages WHERE NoteId = $id", connection, transaction))
+                            {
+                                cmd.Parameters.AddWithValue("$id", noteId);
+                                using (var reader = cmd.ExecuteReader())
+                                {
+                                    while (reader.Read())
+                                    {
+                                        string rel = reader.GetString(0);
+                                        filesToDelete.Add((true, rel, Path.Combine(imgDir, rel)));
+                                    }
+                                }
+                            }
+
+                            using (var cmd = new SqliteCommand("SELECT FilePath FROM NoteAttachments WHERE NoteId = $id", connection, transaction))
+                            {
+                                cmd.Parameters.AddWithValue("$id", noteId);
+                                using (var reader = cmd.ExecuteReader())
+                                {
+                                    while (reader.Read())
+                                    {
+                                        string rel = reader.GetString(0);
+                                        filesToDelete.Add((false, rel, Path.Combine(attachDir, rel)));
+                                    }
+                                }
+                            }
+
+                            using (var cmd = new SqliteCommand("DELETE FROM Notes WHERE Id = $id", connection, transaction))
+                            {
+                                cmd.Parameters.AddWithValue("$id", noteId);
+                                cmd.ExecuteNonQuery();
+                            }
+
+                            using (var cmd = new SqliteCommand("DELETE FROM Tags WHERE Id NOT IN (SELECT DISTINCT TagId FROM NoteTags)", connection, transaction))
+                            {
+                                cmd.ExecuteNonQuery();
+                            }
+                        }
+                        else
+                        {
+                            string softDeleteSql = "UPDATE Notes SET Status = 1, DeletedAt = datetime('now', 'localtime') WHERE Id = $id";
+                            using (var cmd = new SqliteCommand(softDeleteSql, connection, transaction))
+                            {
+                                cmd.Parameters.AddWithValue("$id", noteId);
+                                cmd.ExecuteNonQuery();
+                            }
+                        }
+
+                        transaction.Commit();
                     }
 
-                    if (status == 1)
+                    if (hardDeleted)
                     {
-                        // Already in trash, hard delete
-                        // 1. Get file paths to delete from disk BEFORE deleting from DB (due to cascade)
-                        var filesToDelete = new List<string>();
-                        
-                        // Get images
-                        string getImagesSql = "SELECT FilePath FROM NoteImages WHERE NoteId = $id";
-                        string imgDir = DatabaseManager.Instance.GetImageFolderPath();
-                        using (var cmd = new SqliteCommand(getImagesSql, connection))
-                        {
-                            cmd.Parameters.AddWithValue("$id", noteId);
-                            using (var reader = cmd.ExecuteReader())
-                            {
-                                while (reader.Read())
-                                {
-                                    string fileName = reader.GetString(0);
-                                    filesToDelete.Add(Path.Combine(imgDir, fileName));
-                                }
-                            }
-                        }
-
-                        // Get attachments
-                        string getAttachmentsSql = "SELECT FilePath FROM NoteAttachments WHERE NoteId = $id";
-                        string attachDir = DatabaseManager.Instance.GetAttachmentsFolderPath();
-                        using (var cmd = new SqliteCommand(getAttachmentsSql, connection))
-                        {
-                            cmd.Parameters.AddWithValue("$id", noteId);
-                            using (var reader = cmd.ExecuteReader())
-                            {
-                                while (reader.Read())
-                                {
-                                    string fileName = reader.GetString(0);
-                                    filesToDelete.Add(Path.Combine(attachDir, fileName));
-                                }
-                            }
-                        }
-
-                        // 2. Delete from DB
-                        string deleteSql = "DELETE FROM Notes WHERE Id = $id";
-                        using (var cmd = new SqliteCommand(deleteSql, connection))
-                        {
-                            cmd.Parameters.AddWithValue("$id", noteId);
-                            cmd.ExecuteNonQuery();
-                        }
-
-                        // 3. Delete physical files
-                        foreach (var filePath in filesToDelete)
+                        foreach (var item in filesToDelete)
                         {
                             try
                             {
-                                bool isImage = filePath.Contains(Path.DirectorySeparatorChar + "img" + Path.DirectorySeparatorChar);
-                                string rootDir = isImage ? imgDir : attachDir;
-                                
-                                // Get relative path from rootDir for DB lookup
-                                string relativePath = filePath.Substring(rootDir.Length).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                                
-                                bool isReferenced = isImage 
-                                    ? DatabaseManager.Instance.IsImageReferenced(relativePath, noteId)
-                                    : DatabaseManager.Instance.IsAttachmentReferenced(relativePath, noteId);
+                                bool isReferenced = item.IsImage
+                                    ? DatabaseManager.IsImageReferencedInConnection(connection, item.RelativePath, noteId)
+                                    : DatabaseManager.IsAttachmentReferencedInConnection(connection, item.RelativePath, noteId);
 
-                                if (!isReferenced && File.Exists(filePath))
+                                if (!isReferenced && File.Exists(item.FullPath))
                                 {
-                                    File.SetAttributes(filePath, FileAttributes.Normal);
-                                    File.Delete(filePath);
+                                    File.SetAttributes(item.FullPath, FileAttributes.Normal);
+                                    File.Delete(item.FullPath);
                                 }
                             }
                             catch (Exception ex)
                             {
-                                System.Diagnostics.Debug.WriteLine($"파일 삭제 오류 ({filePath}): {ex.Message}");
+                                System.Diagnostics.Debug.WriteLine($"파일 삭제 오류 ({item.FullPath}): {ex.Message}");
                             }
-                        }
-
-                        // 4. Cleanup orphaned tags (tags not used by any notes)
-                        string cleanupTagsSql = "DELETE FROM Tags WHERE Id NOT IN (SELECT DISTINCT TagId FROM NoteTags)";
-                        using (var cmd = new SqliteCommand(cleanupTagsSql, connection))
-                        {
-                            cmd.ExecuteNonQuery();
-                        }
-                    }
-                    else
-                    {
-                        // Move to trash
-                        string softDeleteSql = "UPDATE Notes SET Status = 1, DeletedAt = datetime('now', 'localtime') WHERE Id = $id";
-                        using (var cmd = new SqliteCommand(softDeleteSql, connection))
-                        {
-                            cmd.Parameters.AddWithValue("$id", noteId);
-                            cmd.ExecuteNonQuery();
                         }
                     }
                 }
@@ -1592,58 +1621,66 @@ namespace CatchCapture
                     PreviewGrid.Visibility = Visibility.Collapsed;
                     PreviewViewer.Document = null;
 
-                    using (var connection = new SqliteConnection($"Data Source={DatabaseManager.Instance.DbFilePath}"))
+                    using (var connection = DatabaseManager.Instance.CreateNoteConnection())
                     {
-                        connection.Open();
-                        
-                        // 1. Get images to delete
                         var imagesToDelete = new List<string>();
-                        string imgSql = "SELECT FilePath FROM NoteImages WHERE NoteId IN (SELECT Id FROM Notes WHERE Status = 1)";
-                        using (var cmd = new SqliteCommand(imgSql, connection))
-                        using (var reader = cmd.ExecuteReader())
-                        {
-                            while (reader.Read()) imagesToDelete.Add(reader.GetString(0));
-                        }
-                        
-                        // 2. Get attachments to delete
                         var attachToDelete = new List<string>();
-                        string attachSql = "SELECT FilePath FROM NoteAttachments WHERE NoteId IN (SELECT Id FROM Notes WHERE Status = 1)";
-                        using (var cmd = new SqliteCommand(attachSql, connection))
-                        using (var reader = cmd.ExecuteReader())
+
+                        using (var transaction = connection.BeginTransaction())
                         {
-                            while (reader.Read()) attachToDelete.Add(reader.GetString(0));
+                            string imgSql = "SELECT FilePath FROM NoteImages WHERE NoteId IN (SELECT Id FROM Notes WHERE Status = 1)";
+                            using (var cmd = new SqliteCommand(imgSql, connection, transaction))
+                            using (var reader = cmd.ExecuteReader())
+                            {
+                                while (reader.Read()) imagesToDelete.Add(reader.GetString(0));
+                            }
+
+                            string attachSql = "SELECT FilePath FROM NoteAttachments WHERE NoteId IN (SELECT Id FROM Notes WHERE Status = 1)";
+                            using (var cmd = new SqliteCommand(attachSql, connection, transaction))
+                            using (var reader = cmd.ExecuteReader())
+                            {
+                                while (reader.Read()) attachToDelete.Add(reader.GetString(0));
+                            }
+
+                            using (var cmd = new SqliteCommand("DELETE FROM Notes WHERE Status = 1", connection, transaction))
+                            {
+                                cmd.ExecuteNonQuery();
+                            }
+
+                            using (var cmd = new SqliteCommand("DELETE FROM Tags WHERE Id NOT IN (SELECT DISTINCT TagId FROM NoteTags)", connection, transaction))
+                            {
+                                cmd.ExecuteNonQuery();
+                            }
+
+                            transaction.Commit();
                         }
 
-                        // 3. Delete from DB
-                        using (var cmd = new SqliteCommand("DELETE FROM Notes WHERE Status = 1", connection))
-                        {
-                            cmd.ExecuteNonQuery();
-                        }
-                        
-                        // 4. Delete physical files (Only if NOT referenced by other active notes)
-                         string imgDir = DatabaseManager.Instance.GetImageFolderPath();
+                        string imgDir = DatabaseManager.Instance.GetImageFolderPath();
                         foreach (var file in imagesToDelete)
                         {
-                            try 
-                            { 
-                                if (!DatabaseManager.Instance.IsImageReferenced(file))
+                            try
+                            {
+                                if (!DatabaseManager.IsImageReferencedInConnection(connection, file))
                                 {
                                     string fullPath = Path.Combine(imgDir, file);
-                                    if(File.Exists(fullPath)) File.Delete(fullPath); 
+                                    if (File.Exists(fullPath)) File.Delete(fullPath);
                                 }
-                            } catch { }
+                            }
+                            catch { }
                         }
-                         string attachDir = DatabaseManager.Instance.GetAttachmentsFolderPath();
+
+                        string attachDir = DatabaseManager.Instance.GetAttachmentsFolderPath();
                         foreach (var file in attachToDelete)
                         {
-                            try 
-                            { 
-                                if (!DatabaseManager.Instance.IsAttachmentReferenced(file))
+                            try
+                            {
+                                if (!DatabaseManager.IsAttachmentReferencedInConnection(connection, file))
                                 {
                                     string fullPath = Path.Combine(attachDir, file);
-                                    if(File.Exists(fullPath)) File.Delete(fullPath); 
+                                    if (File.Exists(fullPath)) File.Delete(fullPath);
                                 }
-                            } catch { }
+                            }
+                            catch { }
                         }
                     }
                     

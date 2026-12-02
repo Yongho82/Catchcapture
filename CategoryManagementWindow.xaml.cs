@@ -18,7 +18,18 @@ namespace CatchCapture
             this.MouseDown += (s, e) => { if (e.LeftButton == MouseButtonState.Pressed) DragMove(); };
 
             UpdateUIText();
-            CatchCapture.Resources.LocalizationManager.LanguageChanged += (s, e) => UpdateUIText();
+            CatchCapture.Resources.LocalizationManager.LanguageChanged += OnLanguageChanged;
+        }
+
+        private void OnLanguageChanged(object? sender, EventArgs e)
+        {
+            Dispatcher.BeginInvoke(new Action(UpdateUIText));
+        }
+
+        protected override void OnClosed(EventArgs e)
+        {
+            CatchCapture.Resources.LocalizationManager.LanguageChanged -= OnLanguageChanged;
+            base.OnClosed(e);
         }
 
         private void UpdateUIText()

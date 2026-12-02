@@ -31,6 +31,7 @@ namespace CatchCapture
             {
                 _suppressThemeUpdate = true;
                 InitializeComponent();
+                DisplayCoordinateHelper.FitWindowToMonitorWorkArea(this, 0.94, 0.94);
                 _settings = Settings.Load().Clone();
                 
                 // Initialize ComboBox items (available keys, languages)
@@ -150,7 +151,8 @@ private void UpdateUIText()
                 
                 // 앱 이름과 하단 정보
                 if (SidebarAppNameText != null) SidebarAppNameText.Text = LocalizationManager.GetString("AppTitle");
-                if (VersionText != null) VersionText.Text = $"{LocalizationManager.GetString("Version")} 1.0.0";
+                var appVer = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.5";
+                if (VersionText != null) VersionText.Text = $"{LocalizationManager.GetString("Version")} {appVer}";
                 if (WebsiteIcon != null) WebsiteIcon.ToolTip = LocalizationManager.GetString("VisitHomepage");
                 if (RestoreDefaultsText != null) RestoreDefaultsText.Text = LocalizationManager.GetString("RestoreDefaults");
                 if (PrivacyPolicyText != null) PrivacyPolicyText.Text = LocalizationManager.GetString("PrivacyPolicy");
@@ -1313,7 +1315,16 @@ private void InitLanguageComboBox()
         private void LoadSystemPage()
         {
             if (StartWithWindowsCheckBox != null) StartWithWindowsCheckBox.IsChecked = _settings.StartWithWindows;
-            if (RunAsAdminCheckBox != null) RunAsAdminCheckBox.IsChecked = _settings.RunAsAdmin;
+            bool isPackaged = IsPackagedApp();
+            if (RunAsAdminCheckBox != null)
+            {
+                RunAsAdminCheckBox.IsChecked = !isPackaged && _settings.RunAsAdmin;
+                RunAsAdminCheckBox.Visibility = isPackaged ? Visibility.Collapsed : Visibility.Visible;
+            }
+            if (AdminInfoIcon != null)
+            {
+                AdminInfoIcon.Visibility = isPackaged ? Visibility.Collapsed : Visibility.Visible;
+            }
             
             if (StartupModeTrayRadio != null && _settings.StartupMode == "Tray") StartupModeTrayRadio.IsChecked = true;
             else if (StartupModeSimpleRadio != null && _settings.StartupMode == "Simple") StartupModeSimpleRadio.IsChecked = true;
@@ -2118,7 +2129,7 @@ private void InitLanguageComboBox()
             if (_loadedPages.Contains("System"))
             {
                 _settings.StartWithWindows = StartWithWindowsCheckBox.IsChecked == true;
-                _settings.RunAsAdmin = RunAsAdminCheckBox.IsChecked == true;
+                _settings.RunAsAdmin = !IsPackagedApp() && RunAsAdminCheckBox.IsChecked == true;
                 if (StartupModeTrayRadio.IsChecked == true) { _settings.StartupMode = "Tray"; _settings.LastActiveMode = "Tray"; }
                 else if (StartupModeNormalRadio.IsChecked == true) { _settings.StartupMode = "Normal"; _settings.LastActiveMode = "Normal"; }
                 else if (StartupModeSimpleRadio.IsChecked == true) { _settings.StartupMode = "Simple"; _settings.LastActiveMode = "Simple"; }
@@ -2263,12 +2274,40 @@ private void InitLanguageComboBox()
             }
         }
 
-        private void SetStartup(bool enable)
+        internal static bool IsPackagedApp()
         {
             try
             {
+                _ = Windows.ApplicationModel.Package.Current.Id;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private async void SetStartup(bool enable)
+        {
+            try
+            {
+                // MSIX 패키지 환경이면 Windows.ApplicationModel.StartupTask 사용
+                if (IsPackagedApp())
+                {
+                    var startupTask = await Windows.ApplicationModel.StartupTask.GetAsync("CatchCaptureStartupTask");
+                    if (enable)
+                    {
+                        await startupTask.RequestEnableAsync();
+                    }
+                    else
+                    {
+                        startupTask.Disable();
+                    }
+                    return;
+                }
+
                 string appName = "CatchCapture";
-                string exePath = System.Reflection.Assembly.GetExecutingAssembly().Location.Replace(".dll", ".exe");
+                string exePath = Environment.ProcessPath ?? System.Reflection.Assembly.GetExecutingAssembly().Location.Replace(".dll", ".exe");
                 
                 using (var key = Registry.CurrentUser.OpenSubKey("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", true))
                 {
@@ -2284,7 +2323,7 @@ private void InitLanguageComboBox()
             }
             catch (Exception ex)
             {
-                CatchCapture.CustomMessageBox.Show($"시작 프로그램 설정 중 오류가 발생했습니다: {ex.Message}", "오류", MessageBoxButton.OK, MessageBoxImage.Error);
+                CatchCapture.CustomMessageBox.Show($"시작 프로그램 설정 중 오류가 발생했습니다: {ex.Message}", LocalizationManager.GetString("Error"), MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
 
@@ -2364,9 +2403,8 @@ private void InitLanguageComboBox()
             if (LanguageComboBox.SelectedItem is ComboBoxItem selectedItem)
             {
                 string selectedLang = selectedItem.Tag?.ToString() ?? "ko";
-                // 즉시 적용: 미리보기 텍스트 갱신을 위해 런타임 변경
+                // 즉시 적용: 미리보기 텍스트 갱신을 위해 런타임 변경 (Models.LocalizationManager는 Resources에 위임하므로 1회만 호출)
                 LocalizationManager.SetLanguage(selectedLang);
-                CatchCapture.Models.LocalizationManager.SetLanguage(selectedLang);
                 if (LanguageRestartNotice != null) 
                     LanguageRestartNotice.Visibility = Visibility.Collapsed;
             }
@@ -2858,16 +2896,52 @@ private void InitLanguageComboBox()
                 {
                     if (CatchCapture.CustomMessageBox.Show(LocalizationManager.GetString("ImportConfirmMsg"), LocalizationManager.GetString("Confirm"), MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes)
                     {
-                        string targetDir = _settings.DefaultSaveFolder;
-                        if (!Directory.Exists(targetDir)) Directory.CreateDirectory(targetDir);
+                        string baseSaveFolder = string.IsNullOrEmpty(_settings.DefaultSaveFolder)
+                            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "CatchCapture")
+                            : DatabaseManager.EnsureCatchCaptureSubFolder(_settings.DefaultSaveFolder);
+                        if (!Directory.Exists(baseSaveFolder)) Directory.CreateDirectory(baseSaveFolder);
 
                         DatabaseManager.Instance.CloseConnection(); // This should close both if implemented correctly
                         Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
-                        GC.Collect();
-                        GC.WaitForPendingFinalizers();
-                        System.Threading.Thread.Sleep(200);
 
-                        System.IO.Compression.ZipFile.ExtractToDirectory(ofd.FileName, targetDir, true);
+                        string normalizedRoot = Path.GetFullPath(baseSaveFolder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                        string tempStage = Path.Combine(Path.GetTempPath(), "CatchCapture_HistImport_" + Guid.NewGuid().ToString("N"));
+                        try
+                        {
+                            Directory.CreateDirectory(tempStage);
+                            string stageRoot = Path.GetFullPath(tempStage).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                            using (var archive = System.IO.Compression.ZipFile.OpenRead(ofd.FileName))
+                            {
+                                foreach (var entry in archive.Entries)
+                                {
+                                    if (string.IsNullOrEmpty(entry.Name)) continue;
+                                    string destStage = Path.GetFullPath(Path.Combine(stageRoot, entry.FullName));
+                                    if (!destStage.StartsWith(stageRoot, StringComparison.OrdinalIgnoreCase))
+                                        throw new InvalidDataException($"Unsafe zip entry: {entry.FullName}");
+                                    string? d = Path.GetDirectoryName(destStage);
+                                    if (!string.IsNullOrEmpty(d) && !Directory.Exists(d)) Directory.CreateDirectory(d);
+                                    using var es = entry.Open();
+                                    using var fs = new FileStream(destStage, FileMode.Create, FileAccess.Write);
+                                    es.CopyTo(fs);
+                                }
+                            }
+
+                            // Verify staged copy before replacing target files
+                            foreach (var srcFile in Directory.GetFiles(tempStage, "*", SearchOption.AllDirectories))
+                            {
+                                string rel = Path.GetRelativePath(tempStage, srcFile);
+                                string dest = Path.GetFullPath(Path.Combine(normalizedRoot, rel));
+                                if (!dest.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase)) continue;
+                                string? d = Path.GetDirectoryName(dest);
+                                if (!string.IsNullOrEmpty(d) && !Directory.Exists(d)) Directory.CreateDirectory(d);
+                                File.Copy(srcFile, dest, true);
+                            }
+                        }
+                        finally
+                        {
+                            try { if (Directory.Exists(tempStage)) Directory.Delete(tempStage, true); } catch { }
+                        }
+
                         DatabaseManager.Instance.Reinitialize();
                         CatchCapture.CustomMessageBox.Show(LocalizationManager.GetString("ImportSuccessMsg"), LocalizationManager.GetString("Success"), MessageBoxButton.OK, MessageBoxImage.Information);
                     }

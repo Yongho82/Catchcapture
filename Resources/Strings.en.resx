@@ -1043,4 +1043,9 @@ If the problem persists, please contact us via the 'Contact Us' link at the bott
   <data name="ConfirmClearAll" xml:space="preserve"><value>Are you sure you want to clear all drafts?</value></data>
   <data name="ConfirmRestore" xml:space="preserve"><value>Do you want to restore the selected content?\nAny current changes will be lost.</value></data>
   <data name="NoTitle" xml:space="preserve"><value>(No Title)</value></data>
+  <data name="OcrCaptureTooltip" xml:space="preserve"><value>OCR Capture</value></data>
+  <data name="NumberingTooltip" xml:space="preserve"><value>Numbering</value></data>
+  <data name="FileNameTemplate" xml:space="preserve"><value>Filename Template</value></data>
+  <data name="CatchNote" xml:space="preserve"><value>CatchNote</value></data>
+  <data name="CatchNoteStoreTooltip" xml:space="preserve"><value>CatchNote (Microsoft Store)</value></data>
 </root>

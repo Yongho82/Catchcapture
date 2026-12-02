@@ -35,7 +35,6 @@ namespace CatchCapture
             if (clickedElement != null)
             {
                 SelectObject(clickedElement);
-                // 모든 인터랙티브 요소는 이제 공통 드래그 로직 또는 자체 핸들을 사용합니다.
                 SaveForUndo(); // 드래그 전 상태 저장
                 isDraggingObject = true;
                 objectDragLastPoint = clickPoint;
@@ -45,7 +44,8 @@ namespace CatchCapture
                 ImageCanvas.MouseMove += Preview_SelectMouseMove;
                 ImageCanvas.MouseLeftButtonUp -= Preview_SelectMouseUp;
                 ImageCanvas.MouseLeftButtonUp += Preview_SelectMouseUp;
-                ImageCanvas.LostMouseCapture -= (s, ev) => { isDraggingObject = false; };
+                ImageCanvas.LostMouseCapture -= ImageCanvas_LostMouseCapture;
+                ImageCanvas.LostMouseCapture += ImageCanvas_LostMouseCapture;
                 return true;
             }
             else
@@ -57,6 +57,11 @@ namespace CatchCapture
                 }
                 return false;
             }
+        }
+
+        private void ImageCanvas_LostMouseCapture(object sender, MouseEventArgs e)
+        {
+            isDraggingObject = false;
         }
 
         private void Preview_SelectMouseMove(object sender, MouseEventArgs e)
@@ -278,6 +283,7 @@ namespace CatchCapture
             {
                 if (objectSelectionBorder != null) objectSelectionBorder.Visibility = Visibility.Collapsed;
                 if (objectConfirmButton != null) objectConfirmButton.Visibility = Visibility.Collapsed;
+                if (objectCopyButton != null) objectCopyButton.Visibility = Visibility.Collapsed;
                 if (objectDeleteButton != null) objectDeleteButton.Visibility = Visibility.Collapsed;
                 return;
             }

@@ -27,19 +27,7 @@ namespace CatchCapture.Utilities
                 var processedBitmap = await Task.Run(() => EnhanceImageForOcr(bitmapSource));
 
                 // BitmapSource를 SoftwareBitmap으로 변환
-                SoftwareBitmap softwareBitmap;
-                using (var stream = new MemoryStream())
-                {
-                    // WPF Encoder 사용
-                    System.Windows.Media.Imaging.BitmapEncoder encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
-                    encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(processedBitmap)); // 처리된 이미지 사용
-                    encoder.Save(stream);
-                    stream.Position = 0;
-
-                    // UWP Decoder 사용
-                    Windows.Graphics.Imaging.BitmapDecoder decoder = await Windows.Graphics.Imaging.BitmapDecoder.CreateAsync(stream.AsRandomAccessStream());
-                    softwareBitmap = await decoder.GetSoftwareBitmapAsync();
-                }
+                using SoftwareBitmap softwareBitmap = await CreateSoftwareBitmapAsync(processedBitmap);
 
                 // 2. 다국어 인식 시도 (한국어, 일본어, 영어 순)
                 // Windows OCR은 한 번에 하나의 언어만 지원하므로, 여러 언어로 시도하여 가장 좋은 결과를 선택합니다.
@@ -212,26 +200,30 @@ namespace CatchCapture.Utilities
             
             return sb.ToString().Trim();
         }
+        private static async Task<SoftwareBitmap> CreateSoftwareBitmapAsync(BitmapSource processedBitmap)
+        {
+            using var stream = new MemoryStream();
+            System.Windows.Media.Imaging.BitmapEncoder encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+            encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(processedBitmap));
+            encoder.Save(stream);
+            stream.Position = 0;
+
+            Windows.Graphics.Imaging.BitmapDecoder decoder = await Windows.Graphics.Imaging.BitmapDecoder.CreateAsync(stream.AsRandomAccessStream());
+            return await decoder.GetSoftwareBitmapAsync();
+        }
+
         private static BitmapSource EnhanceImageForOcr(BitmapSource source)
         {
             try
             {
                 // 1. System.Drawing.Bitmap으로 변환
-                Bitmap bitmap;
-                using (var stream = new MemoryStream())
-                {
-                    var encoder = new PngBitmapEncoder();
-                    encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(source));
-                    encoder.Save(stream);
-                    stream.Position = 0;
-                    bitmap = new Bitmap(stream);
-                }
+                using Bitmap bitmap = CreateBitmapFromSource(source);
 
                 // 2. 확대 (3배)
                 float scaleFactor = 3.0f;
                 int newWidth = (int)(bitmap.Width * scaleFactor);
                 int newHeight = (int)(bitmap.Height * scaleFactor);
-                var enlarged = new Bitmap(newWidth, newHeight);
+                using var enlarged = new Bitmap(newWidth, newHeight);
                 
                 using (var g = Graphics.FromImage(enlarged))
                 {
@@ -240,46 +232,42 @@ namespace CatchCapture.Utilities
                     g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
                     g.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighQuality;
                     
-                    // 배경을 흰색으로 채움 (투명 배경 대응)
                     g.Clear(Color.White);
                     g.DrawImage(bitmap, 0, 0, newWidth, newHeight);
                 }
-                bitmap.Dispose();
 
-                // 3. 이미지 처리 (그레이스케일 -> 대비 -> 이진화)
-                // LockBits를 사용하여 고속 처리
+                // 3. 이미지 처리 (그레이스케일 -> 대비)
                 BitmapData data = enlarged.LockBits(new Rectangle(0, 0, newWidth, newHeight), 
                     ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
-
-                int bytes = Math.Abs(data.Stride) * newHeight;
-                byte[] rgbValues = new byte[bytes];
-                System.Runtime.InteropServices.Marshal.Copy(data.Scan0, rgbValues, 0, bytes);
-
-                for (int i = 0; i < rgbValues.Length; i += 4)
+                try
                 {
-                    // BGRA 순서
-                    byte b = rgbValues[i];
-                    byte g = rgbValues[i + 1];
-                    byte r = rgbValues[i + 2];
+                    int bytes = Math.Abs(data.Stride) * newHeight;
+                    byte[] rgbValues = new byte[bytes];
+                    System.Runtime.InteropServices.Marshal.Copy(data.Scan0, rgbValues, 0, bytes);
 
-                    // 그레이스케일
-                    int gray = (int)(r * 0.299 + g * 0.587 + b * 0.114);
+                    for (int i = 0; i < rgbValues.Length; i += 4)
+                    {
+                        byte b = rgbValues[i];
+                        byte g = rgbValues[i + 1];
+                        byte r = rgbValues[i + 2];
 
-                    // 대비 증가 (Contrast Stretching)
-                    // 1.5 -> 1.3으로 완화하여 자연스럽게 처리
-                    double contrast = 1.3; 
-                    double cGray = ((((gray / 255.0) - 0.5) * contrast) + 0.5) * 255.0;
-                    gray = (int)Math.Max(0, Math.Min(255, cGray));
+                        int gray = (int)(r * 0.299 + g * 0.587 + b * 0.114);
+                        double contrast = 1.3; 
+                        double cGray = ((((gray / 255.0) - 0.5) * contrast) + 0.5) * 255.0;
+                        gray = (int)Math.Max(0, Math.Min(255, cGray));
 
-                    // 이진화 제거: 그레이스케일 값을 그대로 사용 (정보 손실 방지)
-                    rgbValues[i] = (byte)gray;     // B
-                    rgbValues[i + 1] = (byte)gray; // G
-                    rgbValues[i + 2] = (byte)gray; // R
-                    rgbValues[i + 3] = 255;        // A (완전 불투명)
+                        rgbValues[i] = (byte)gray;     // B
+                        rgbValues[i + 1] = (byte)gray; // G
+                        rgbValues[i + 2] = (byte)gray; // R
+                        rgbValues[i + 3] = 255;        // A
+                    }
+
+                    System.Runtime.InteropServices.Marshal.Copy(rgbValues, 0, data.Scan0, bytes);
                 }
-
-                System.Runtime.InteropServices.Marshal.Copy(rgbValues, 0, data.Scan0, bytes);
-                enlarged.UnlockBits(data);
+                finally
+                {
+                    enlarged.UnlockBits(data);
+                }
 
                 // 4. BitmapSource로 변환
                 using (var stream = new MemoryStream())
@@ -293,16 +281,24 @@ namespace CatchCapture.Utilities
                     bitmapImage.StreamSource = stream;
                     bitmapImage.EndInit();
                     bitmapImage.Freeze();
-                    
-                    enlarged.Dispose();
                     return bitmapImage;
                 }
             }
             catch
             {
-                // 전처리 실패 시 원본 반환
                 return source;
             }
+        }
+
+        private static Bitmap CreateBitmapFromSource(BitmapSource source)
+        {
+            using var stream = new MemoryStream();
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(source));
+            encoder.Save(stream);
+            stream.Position = 0;
+            using var temp = new Bitmap(stream);
+            return new Bitmap(temp);
         }
     }
 }

@@ -7,7 +7,7 @@
 
         mc:Ignorable="d"
         WindowStartupLocation="CenterScreen" ResizeMode="CanResize"
-        MinHeight="300" Height="820" MinWidth="1100" Width="1430"
+        MinHeight="420" Height="760" MinWidth="680" Width="1180"
         Title="히스토리 - 캐치캡처"
         Background="Transparent" WindowStyle="None" AllowsTransparency="True"
         UseLayoutRounding="True">

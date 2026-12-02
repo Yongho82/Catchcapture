@@ -11,6 +11,9 @@ namespace CatchCapture.Utilities
 {
     public class StickerWindow : Window
     {
+        private static StickerWindow? _activeSticker;
+        private readonly DispatcherTimer _autoCloseTimer;
+
         public StickerWindow(string message)
         {
             WindowStyle = WindowStyle.None;
@@ -110,20 +113,28 @@ namespace CatchCapture.Utilities
             };
 
             // Auto close timer
-            var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3.0) };
-            timer.Tick += (s, e) => 
+            _autoCloseTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3.0) };
+            _autoCloseTimer.Tick += (s, e) =>
             {
-                timer.Stop();
+                _autoCloseTimer.Stop();
                 // Fade Out / Drop Down
                 var fadeOut = new System.Windows.Media.Animation.DoubleAnimation(1, 0, TimeSpan.FromSeconds(0.3));
-                // Optional: Slide down
                 var slideDown = new System.Windows.Media.Animation.DoubleAnimation(this.Top, this.Top + 20, TimeSpan.FromSeconds(0.3));
-                
-                fadeOut.Completed += (s2, e2) => Close();
+
+                fadeOut.Completed += (s2, e2) =>
+                {
+                    if (ReferenceEquals(_activeSticker, this)) _activeSticker = null;
+                    Close();
+                };
                 this.BeginAnimation(OpacityProperty, fadeOut);
                 this.BeginAnimation(TopProperty, slideDown);
             };
-            timer.Start();
+            _autoCloseTimer.Start();
+            this.Closed += (s, e) =>
+            {
+                _autoCloseTimer.Stop();
+                if (ReferenceEquals(_activeSticker, this)) _activeSticker = null;
+            };
         }
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -145,14 +156,36 @@ namespace CatchCapture.Utilities
 
         public static void Show(string message)
         {
-            // Run on UI thread
-            if (Application.Current != null)
+            // Run on UI thread without blocking caller
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher == null || dispatcher.HasShutdownStarted) return;
+
+            void ShowCore()
             {
-                Application.Current.Dispatcher.Invoke(() => 
+                try
                 {
+                    if (_activeSticker != null)
+                    {
+                        var prev = _activeSticker;
+                        _activeSticker = null;
+                        prev._autoCloseTimer.Stop();
+                        prev.Close();
+                    }
+
                     var win = new StickerWindow(message);
+                    _activeSticker = win;
                     win.Show();
-                });
+                }
+                catch { }
+            }
+
+            if (dispatcher.CheckAccess())
+            {
+                ShowCore();
+            }
+            else
+            {
+                dispatcher.BeginInvoke((Action)ShowCore);
             }
         }
     }

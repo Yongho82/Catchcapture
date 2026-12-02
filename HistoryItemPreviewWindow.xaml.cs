@@ -291,6 +291,8 @@ namespace CatchCapture
 
                     if (image == null) return;
 
+                    if (!NoteLockCheckWindow.EnsureUnlocked(Settings.Load(), this)) return;
+
                     // 노트 생성 윈도우 직접 호출
                     var noteWin = new NoteInputWindow(image, _item.SourceApp, _item.SourceTitle);
                     noteWin.Show();

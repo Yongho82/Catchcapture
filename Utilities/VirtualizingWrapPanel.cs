@@ -57,10 +57,12 @@ namespace CatchCapture.Utilities
                 }
 
                 int itemsPerRow = GetItemsPerRow();
+                double itemH = Math.Max(1.0, ItemHeight);
+                double itemW = Math.Max(1.0, ItemWidth);
 
                 // Determine visible range with buffer
-                int firstVisibleRow = (int)(_offset.Y / ItemHeight);
-                int lastVisibleRow = (int)((_offset.Y + _viewport.Height) / ItemHeight);
+                int firstVisibleRow = (int)(_offset.Y / itemH);
+                int lastVisibleRow = (int)((_offset.Y + _viewport.Height) / itemH);
                 
                 int firstVisibleItemIndex = firstVisibleRow * itemsPerRow;
                 int lastVisibleItemIndex = (lastVisibleRow + 1) * itemsPerRow - 1;
@@ -158,7 +160,8 @@ namespace CatchCapture.Utilities
 
         private int GetItemsPerRow()
         {
-            int count = (int)(_viewport.Width / ItemWidth);
+            double itemW = Math.Max(1.0, ItemWidth);
+            int count = (int)(_viewport.Width / itemW);
             return count > 0 ? count : 1;
         }
 
@@ -169,11 +172,13 @@ namespace CatchCapture.Utilities
             if (double.IsInfinity(viewport.Width)) viewport.Width = _viewport.Width > 0 ? _viewport.Width : 800;
             if (double.IsInfinity(viewport.Height)) viewport.Height = _viewport.Height > 0 ? _viewport.Height : 600;
 
-            int itemsPerRow = (int)(viewport.Width / ItemWidth);
+            double itemW = Math.Max(1.0, ItemWidth);
+            double itemH = Math.Max(1.0, ItemHeight);
+            int itemsPerRow = (int)(viewport.Width / itemW);
             if (itemsPerRow <= 0) itemsPerRow = 1;
 
             int rowCount = (int)Math.Ceiling((double)itemCount / itemsPerRow);
-            Size extent = new Size(itemsPerRow * ItemWidth, rowCount * ItemHeight);
+            Size extent = new Size(itemsPerRow * itemW, rowCount * itemH);
 
             if (extent != _extent || viewport != _viewport)
             {
@@ -224,7 +229,15 @@ namespace CatchCapture.Utilities
         public void MouseWheelLeft() => SetHorizontalOffset(HorizontalOffset - 75);
         public void MouseWheelRight() => SetHorizontalOffset(HorizontalOffset + 75);
 
-        public void SetHorizontalOffset(double offset) { }
+        public void SetHorizontalOffset(double offset)
+        {
+            if (offset < 0 || _viewport.Width >= _extent.Width) offset = 0;
+            else if (offset + _viewport.Width > _extent.Width) offset = _extent.Width - _viewport.Width;
+
+            _offset.X = offset;
+            ScrollOwner?.InvalidateScrollInfo();
+            InvalidateArrange();
+        }
 
         public void SetVerticalOffset(double offset)
         {
@@ -236,7 +249,37 @@ namespace CatchCapture.Utilities
             InvalidateMeasure();
         }
 
-        public Rect MakeVisible(Visual visual, Rect rectangle) => new Rect();
+        public Rect MakeVisible(Visual visual, Rect rectangle)
+        {
+            try
+            {
+                if (visual is UIElement element)
+                {
+                    var itemsControl = ItemsControl.GetItemsOwner(this);
+                    int index = itemsControl != null ? itemsControl.ItemContainerGenerator.IndexFromContainer(element) : -1;
+                    if (index >= 0)
+                    {
+                        int itemsPerRow = GetItemsPerRow();
+                        double itemH = Math.Max(1.0, ItemHeight);
+                        int row = index / itemsPerRow;
+                        double itemTop = row * itemH;
+                        double itemBottom = itemTop + itemH;
+
+                        if (itemTop < _offset.Y)
+                        {
+                            SetVerticalOffset(itemTop);
+                        }
+                        else if (itemBottom > _offset.Y + _viewport.Height)
+                        {
+                            SetVerticalOffset(Math.Max(0, itemBottom - _viewport.Height));
+                        }
+                        return new Rect(0, itemTop - _offset.Y, Math.Max(1.0, ItemWidth), itemH);
+                    }
+                }
+            }
+            catch { }
+            return rectangle;
+        }
 
     }
 }

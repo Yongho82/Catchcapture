@@ -9,8 +9,9 @@ namespace CatchCapture.Recording
     /// Animated GIF 인코더 - 외부 라이브러리 없이 순수 C# 구현
     /// NGif 라이브러리 기반 (Public Domain)
     /// </summary>
-    public class AnimatedGifEncoder
+    public class AnimatedGifEncoder : IDisposable
     {
+        private bool _disposed = false;
         private int _width;
         private int _height;
         private Color _transparent = Color.Empty;
@@ -146,7 +147,11 @@ namespace CatchCapture.Recording
             {
                 _stream?.WriteByte(0x3b); // GIF Trailer
                 _stream?.Flush();
-                if (_closeStream) _stream?.Close();
+                if (_closeStream && _stream != null)
+                {
+                    _stream.Dispose();
+                    _stream = null;
+                }
                 _started = false;
                 return true;
             }
@@ -154,6 +159,22 @@ namespace CatchCapture.Recording
             {
                 return false;
             }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (_closeStream && _stream != null)
+            {
+                try { _stream.Dispose(); } catch { }
+                _stream = null;
+            }
+            _image = null;
+            _pixels = null;
+            _indexedPixels = null;
+            _started = false;
+            GC.SuppressFinalize(this);
         }
 
         /// <summary>
@@ -176,32 +197,42 @@ namespace CatchCapture.Recording
             int w = _image!.Width;
             int h = _image.Height;
 
+            Bitmap? resized = null;
             if (w != _width || h != _height)
             {
-                var temp = new Bitmap(_width, _height);
-                using (var g = Graphics.FromImage(temp))
+                resized = new Bitmap(_width, _height);
+                using (var g = Graphics.FromImage(resized))
                 {
                     g.DrawImage(_image, 0, 0, _width, _height);
                 }
-                _image = temp;
             }
 
-            var bitmap = new Bitmap(_image);
+            using var bitmap = resized ?? new Bitmap(_image);
             _pixels = new byte[3 * _width * _height];
-            
-            int idx = 0;
-            for (int y = 0; y < _height; y++)
+            var rect = new Rectangle(0, 0, _width, _height);
+            var bmpData = bitmap.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try
             {
-                for (int x = 0; x < _width; x++)
+                int stride = Math.Abs(bmpData.Stride);
+                byte[] rowBuf = new byte[stride];
+                int idx = 0;
+                for (int y = 0; y < _height; y++)
                 {
-                    var c = bitmap.GetPixel(x, y);
-                    _pixels[idx++] = c.R;
-                    _pixels[idx++] = c.G;
-                    _pixels[idx++] = c.B;
+                    IntPtr rowPtr = IntPtr.Add(bmpData.Scan0, y * bmpData.Stride);
+                    System.Runtime.InteropServices.Marshal.Copy(rowPtr, rowBuf, 0, stride);
+                    for (int x = 0; x < _width; x++)
+                    {
+                        int off = x * 3;
+                        _pixels[idx++] = rowBuf[off + 2]; // R
+                        _pixels[idx++] = rowBuf[off + 1]; // G
+                        _pixels[idx++] = rowBuf[off];     // B
+                    }
                 }
             }
-
-            bitmap.Dispose();
+            finally
+            {
+                bitmap.UnlockBits(bmpData);
+            }
         }
 
         /// <summary>

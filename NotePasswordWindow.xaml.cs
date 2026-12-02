@@ -14,9 +14,20 @@ namespace CatchCapture
             // Do not pre-fill existing password for security
             TxtHint.Text = existingHint;
             
-            this.MouseDown += (s, e) => { if (e.LeftButton == System.Windows.Input.MouseButtonState.Pressed) DragMove(); };
+            this.MouseDown += (s, e) => { try { if (e.LeftButton == System.Windows.Input.MouseButtonState.Pressed) DragMove(); } catch { } };
             UpdateUIText();
-            CatchCapture.Resources.LocalizationManager.LanguageChanged += (s, e) => UpdateUIText();
+            CatchCapture.Resources.LocalizationManager.LanguageChanged += OnLanguageChanged;
+        }
+
+        private void OnLanguageChanged(object? sender, System.EventArgs e)
+        {
+            Dispatcher.BeginInvoke(new System.Action(UpdateUIText));
+        }
+
+        protected override void OnClosed(System.EventArgs e)
+        {
+            CatchCapture.Resources.LocalizationManager.LanguageChanged -= OnLanguageChanged;
+            base.OnClosed(e);
         }
 
         private void UpdateUIText()
@@ -52,7 +63,7 @@ namespace CatchCapture
                 return;
             }
 
-            Password = PbNewPassword.Password;
+            Password = Settings.HashNotePassword(PbNewPassword.Password);
             Hint = TxtHint.Text;
             DialogResult = true;
             Close();

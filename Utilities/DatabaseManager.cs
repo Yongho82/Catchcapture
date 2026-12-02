@@ -187,6 +187,34 @@ namespace CatchCapture.Utilities
             }
         }
 
+        public SqliteConnection CreateOpenConnection(string dbPath, bool enableForeignKeys = true)
+        {
+            var connection = new SqliteConnection($"Data Source={dbPath}");
+            connection.Open();
+            using (var pragmaCmd = connection.CreateCommand())
+            {
+                pragmaCmd.CommandText = enableForeignKeys
+                    ? "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;"
+                    : "PRAGMA busy_timeout = 5000;";
+                pragmaCmd.ExecuteNonQuery();
+            }
+            return connection;
+        }
+
+        public SqliteConnection CreateNoteConnection() => CreateOpenConnection(DbPath, enableForeignKeys: true);
+
+        public SqliteConnection CreateHistoryConnection() => CreateOpenConnection(HistoryDbPath, enableForeignKeys: false);
+
+        private static string? ResolveSafeRelativePath(string rootDir, string relativePath)
+        {
+            if (string.IsNullOrWhiteSpace(relativePath) || Path.IsPathRooted(relativePath))
+                return null;
+
+            string normalizedRoot = Path.GetFullPath(rootDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            string fullPath = Path.GetFullPath(Path.Combine(normalizedRoot, relativePath));
+            return fullPath.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase) ? fullPath : null;
+        }
+
         private void OpenConnection()
         {
             lock (_dbLock)
@@ -199,6 +227,9 @@ namespace CatchCapture.Utilities
                 if (_activeConnection.State != System.Data.ConnectionState.Open)
                 {
                     _activeConnection.Open();
+                    using var pragmaCmd = _activeConnection.CreateCommand();
+                    pragmaCmd.CommandText = "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;";
+                    pragmaCmd.ExecuteNonQuery();
                 }
             }
         }
@@ -424,24 +455,26 @@ namespace CatchCapture.Utilities
                 if (isLive)
                 {
                     // [실행 중 백업] 연결 유지 + SQLite Backup API 사용
-                    // 주의: _activeConnection이 없으면 일시적으로 열어서 처리
-                    bool needClose = false;
-                    if (_activeConnection == null || _activeConnection.State != System.Data.ConnectionState.Open)
+                    lock (_dbLock)
                     {
-                        OpenConnection();
-                        needClose = true;
-                    }
+                        bool needClose = false;
+                        if (_activeConnection == null || _activeConnection.State != System.Data.ConnectionState.Open)
+                        {
+                            OpenConnection();
+                            needClose = true;
+                        }
 
-                    // Flush changes before backup
-                    CheckpointDatabase(_localDbPath);
+                        // Flush changes before backup
+                        CheckpointDatabase(_localDbPath);
 
-                    using (var cloudConnection = new SqliteConnection($"Data Source={_cloudDbPath}"))
-                    {
-                        cloudConnection.Open();
-                        _activeConnection!.BackupDatabase(cloudConnection);
+                        using (var cloudConnection = new SqliteConnection($"Data Source={_cloudDbPath}"))
+                        {
+                            cloudConnection.Open();
+                            _activeConnection!.BackupDatabase(cloudConnection);
+                        }
+                        
+                        if (needClose) CloseConnection();
                     }
-                    
-                    if (needClose) CloseConnection();
                 }
                 else
                 {
@@ -455,8 +488,7 @@ namespace CatchCapture.Utilities
                     File.Copy(_localDbPath, tempPath, true);
                     
                     // 복사 성공 시 원본 교체
-                    if (File.Exists(_cloudDbPath)) File.Delete(_cloudDbPath);
-                    File.Move(tempPath, _cloudDbPath);
+                    File.Move(tempPath, _cloudDbPath, overwrite: true);
                 }
 
                 // History DB 백업 (단순 복사, 실패해도 무방)
@@ -878,9 +910,12 @@ namespace CatchCapture.Utilities
             string attachDir = Path.Combine(rootDir, "attachments");
             if (!Directory.Exists(attachDir)) Directory.CreateDirectory(attachDir);
 
-            using (var connection = new SqliteConnection($"Data Source={DbPath}"))
+            using (var connection = CreateNoteConnection())
             {
-                connection.Open();
+                using (var walCmd = new SqliteCommand("PRAGMA journal_mode = WAL;", connection))
+                {
+                    walCmd.ExecuteNonQuery();
+                }
 
                 // 1. 테이블 존재 여부 확인 (Notes 테이블 기준)
                 bool tableExists = false;
@@ -1063,6 +1098,15 @@ namespace CatchCapture.Utilities
                 }
                 catch { /* Column might already exist */ }
 
+                // Clean up legacy orphaned rows left over before foreign_keys was enabled
+                using (var cleanupCmd = new SqliteCommand(@"
+                    DELETE FROM NoteImages WHERE NoteId NOT IN (SELECT Id FROM Notes);
+                    DELETE FROM NoteAttachments WHERE NoteId NOT IN (SELECT Id FROM Notes);
+                    DELETE FROM NoteTags WHERE NoteId NOT IN (SELECT Id FROM Notes);", connection))
+                {
+                    cleanupCmd.ExecuteNonQuery();
+                }
+
                 // Insert Default Categories if empty
                 string checkCategories = "SELECT COUNT(*) FROM Categories;";
                 using (var command = new SqliteCommand(checkCategories, connection))
@@ -1090,9 +1134,12 @@ namespace CatchCapture.Utilities
                 string dbDir = Path.GetDirectoryName(HistoryDbPath)!;
                 if (!Directory.Exists(dbDir)) Directory.CreateDirectory(dbDir);
 
-                using (var connection = new SqliteConnection($"Data Source={HistoryDbPath}"))
+                using (var connection = CreateHistoryConnection())
                 {
-                    connection.Open();
+                    using (var walCmd = new SqliteCommand("PRAGMA journal_mode = WAL;", connection))
+                    {
+                        walCmd.ExecuteNonQuery();
+                    }
 
                     // Create Captures (History) table
                     string createCapturesTable = @"
@@ -1172,12 +1219,12 @@ namespace CatchCapture.Utilities
                 // If destination exists, Delete it first (VACUUM INTO requires the target to NOT exist)
                 if (File.Exists(destinationPath)) File.Delete(destinationPath);
 
-                using (var connection = new SqliteConnection($"Data Source={DbFilePath}"))
+                using (var connection = CreateOpenConnection(DbFilePath, enableForeignKeys: true))
                 {
-                    connection.Open();
                     // 'VACUUM INTO' is the safest way to backup a live SQLite database
-                    using (var command = new SqliteCommand($"VACUUM INTO '{destinationPath.Replace("'", "''")}';", connection))
+                    using (var command = new SqliteCommand("VACUUM INTO $dest;", connection))
                     {
+                        command.Parameters.AddWithValue("$dest", destinationPath);
                         command.ExecuteNonQuery();
                     }
                 }
@@ -1207,11 +1254,11 @@ namespace CatchCapture.Utilities
 
                 if (File.Exists(destinationPath)) File.Delete(destinationPath);
 
-                using (var connection = new SqliteConnection($"Data Source={HistoryDbFilePath}"))
+                using (var connection = CreateOpenConnection(HistoryDbFilePath, enableForeignKeys: false))
                 {
-                    connection.Open();
-                    using (var command = new SqliteCommand($"VACUUM INTO '{destinationPath.Replace("'", "''")}';", connection))
+                    using (var command = new SqliteCommand("VACUUM INTO $dest;", connection))
                     {
+                        command.Parameters.AddWithValue("$dest", destinationPath);
                         command.ExecuteNonQuery();
                     }
                 }
@@ -1303,80 +1350,88 @@ namespace CatchCapture.Utilities
         {
             try
             {
-                using (var connection = new SqliteConnection($"Data Source={DbFilePath}"))
+                var filesToCheckAndDelete = new List<(bool IsImage, string RelativePath, string FullPath, long NoteId)>();
+                string imgDir = GetImageFolderPath();
+                string attachDir = GetAttachmentsFolderPath();
+
+                using (var connection = CreateNoteConnection())
                 {
-                    connection.Open();
-                    
-                    // 1. Get notes to permanently delete
-                    var notesToDelete = new List<long>();
-                    string findSql = "SELECT Id FROM Notes WHERE Status = 1 AND DeletedAt <= datetime('now', 'localtime', '-' || $days || ' days')";
-                    using (var cmd = new SqliteCommand(findSql, connection))
+                    using (var transaction = connection.BeginTransaction())
                     {
-                        cmd.Parameters.AddWithValue("$days", daysLimit);
-                        using (var reader = cmd.ExecuteReader())
+                        var notesToDelete = new List<long>();
+                        string findSql = "SELECT Id FROM Notes WHERE Status = 1 AND DeletedAt <= datetime('now', 'localtime', '-' || $days || ' days')";
+                        using (var cmd = new SqliteCommand(findSql, connection, transaction))
                         {
-                            while (reader.Read()) notesToDelete.Add(reader.GetInt64(0));
-                        }
-                    }
-
-                    if (notesToDelete.Count == 0) return;
-
-                    // 2. For each note, perform hard delete (using existing logic or similar)
-                    // Since NoteExplorerWindow has the file deletion logic, maybe we should move it here or centralize it.
-                    // For now, let's implement file deletion here too for automation.
-                    
-                    string imgDir = GetImageFolderPath();
-                    string attachDir = GetAttachmentsFolderPath();
-
-                    foreach (var noteId in notesToDelete)
-                    {
-                        // Get images
-                        using (var cmd = new SqliteCommand("SELECT FilePath FROM NoteImages WHERE NoteId = $id", connection))
-                        {
-                            cmd.Parameters.AddWithValue("$id", noteId);
+                            cmd.Parameters.AddWithValue("$days", daysLimit);
                             using (var reader = cmd.ExecuteReader())
                             {
-                                while (reader.Read())
-                                {
-                                    string fileName = reader.GetString(0);
-                                    // Delete only if no other note references this file
-                                    if (!IsImageReferenced(fileName, noteId))
-                                    {
-                                        try { File.Delete(Path.Combine(imgDir, fileName)); } catch { }
-                                    }
-                                }
+                                while (reader.Read()) notesToDelete.Add(reader.GetInt64(0));
                             }
                         }
 
-                        // Get attachments
-                        using (var cmd = new SqliteCommand("SELECT FilePath FROM NoteAttachments WHERE NoteId = $id", connection))
+                        if (notesToDelete.Count == 0)
                         {
-                            cmd.Parameters.AddWithValue("$id", noteId);
-                            using (var reader = cmd.ExecuteReader())
+                            transaction.Commit();
+                            return;
+                        }
+
+                        foreach (var noteId in notesToDelete)
+                        {
+                            using (var cmd = new SqliteCommand("SELECT FilePath FROM NoteImages WHERE NoteId = $id", connection, transaction))
                             {
-                                while (reader.Read())
+                                cmd.Parameters.AddWithValue("$id", noteId);
+                                using (var reader = cmd.ExecuteReader())
                                 {
-                                    string fileName = reader.GetString(0);
-                                    if (!IsAttachmentReferenced(fileName, noteId))
+                                    while (reader.Read())
                                     {
-                                        try { File.Delete(Path.Combine(attachDir, fileName)); } catch { }
+                                        string fileName = reader.GetString(0);
+                                        string? safeFull = ResolveSafeRelativePath(imgDir, fileName);
+                                        if (safeFull != null) filesToCheckAndDelete.Add((true, fileName, safeFull, noteId));
                                     }
                                 }
                             }
+
+                            using (var cmd = new SqliteCommand("SELECT FilePath FROM NoteAttachments WHERE NoteId = $id", connection, transaction))
+                            {
+                                cmd.Parameters.AddWithValue("$id", noteId);
+                                using (var reader = cmd.ExecuteReader())
+                                {
+                                    while (reader.Read())
+                                    {
+                                        string fileName = reader.GetString(0);
+                                        string? safeFull = ResolveSafeRelativePath(attachDir, fileName);
+                                        if (safeFull != null) filesToCheckAndDelete.Add((false, fileName, safeFull, noteId));
+                                    }
+                                }
+                            }
+
+                            using (var cmd = new SqliteCommand("DELETE FROM Notes WHERE Id = $id", connection, transaction))
+                            {
+                                cmd.Parameters.AddWithValue("$id", noteId);
+                                cmd.ExecuteNonQuery();
+                            }
                         }
 
-                        // Delete from DB
-                        using (var cmd = new SqliteCommand("DELETE FROM Notes WHERE Id = $id", connection))
+                        using (var cmd = new SqliteCommand("DELETE FROM Tags WHERE Id NOT IN (SELECT DISTINCT TagId FROM NoteTags)", connection, transaction))
                         {
-                            cmd.Parameters.AddWithValue("$id", noteId);
                             cmd.ExecuteNonQuery();
                         }
+
+                        transaction.Commit();
+                        _isNoteDirty = true;
                     }
 
-                    // Cleanup orphaned tags
-                    using (var cmd = new SqliteCommand("DELETE FROM Tags WHERE Id NOT IN (SELECT DISTINCT TagId FROM NoteTags)", connection))
+                    // Check remaining references on the same connection after commit before deleting physical files
+                    foreach (var item in filesToCheckAndDelete)
                     {
-                        cmd.ExecuteNonQuery();
+                        bool referenced = item.IsImage
+                            ? IsImageReferencedInConnection(connection, item.RelativePath, item.NoteId)
+                            : IsAttachmentReferencedInConnection(connection, item.RelativePath, item.NoteId);
+
+                        if (!referenced && File.Exists(item.FullPath))
+                        {
+                            try { File.Delete(item.FullPath); } catch { }
+                        }
                     }
                 }
             }
@@ -1390,9 +1445,8 @@ namespace CatchCapture.Utilities
         {
             try
             {
-                using (var connection = new SqliteConnection($"Data Source={HistoryDbPath}"))
+                using (var connection = CreateHistoryConnection())
                 {
-                    connection.Open();
 
                     // 1. Move old items to trash (Status 0 -> 1)
                     if (retentionDays > 0)
@@ -1449,9 +1503,8 @@ namespace CatchCapture.Utilities
 
         public void AddNoteImage(long noteId, string filePath, int orderIndex, string? fileHash = null)
         {
-            using (var connection = new SqliteConnection($"Data Source={DbPath}"))
+            using (var connection = CreateNoteConnection())
             {
-                connection.Open();
                 string sql = "INSERT INTO NoteImages (NoteId, FilePath, OrderIndex, FileHash) VALUES ($noteId, $filePath, $orderIndex, $fileHash);";
                 _isNoteDirty = true; // Mark as dirty
                 using (var command = new SqliteCommand(sql, connection))
@@ -1467,9 +1520,8 @@ namespace CatchCapture.Utilities
 
         public long InsertNote(string title, string content, string contentXaml, string tags, string fileName, string? sourceApp, string? sourceUrl, long categoryId = 1)
         {
-            using (var connection = new SqliteConnection($"Data Source={DbPath}"))
+            using (var connection = CreateNoteConnection())
             {
-                connection.Open();
                 _isNoteDirty = true;
                 using (var transaction = connection.BeginTransaction())
                 {
@@ -1503,7 +1555,7 @@ namespace CatchCapture.Utilities
                             {
                                 hash = ComputeHash(fullPath);
                                 // Check if this hash already exists to potentially reuse file (Duplicate Prevention)
-                                string? existingFile = GetExistingImageByHash(hash);
+                                string? existingFile = GetExistingImageByHashInTransaction(hash, connection, transaction);
                                 if (existingFile != null && existingFile != fileName)
                                 {
                                     // Reuse existing file and delete the current temporary one if it's different
@@ -1573,9 +1625,8 @@ namespace CatchCapture.Utilities
 
         public void UpdateNote(long noteId, string title, string content, string contentXaml, string tags, long categoryId)
         {
-            using (var connection = new SqliteConnection($"Data Source={DbPath}"))
+            using (var connection = CreateNoteConnection())
             {
-                connection.Open();
                 _isNoteDirty = true;
                 using (var transaction = connection.BeginTransaction())
                 {
@@ -1645,9 +1696,8 @@ namespace CatchCapture.Utilities
 
         public void InsertAttachment(long noteId, string filePath, string originalName)
         {
-            using (var connection = new SqliteConnection($"Data Source={DbPath}"))
+            using (var connection = CreateNoteConnection())
             {
-                connection.Open();
                 _isNoteDirty = true;
                 string sql = @"
                     INSERT INTO NoteAttachments (NoteId, FilePath, OriginalName, FileType)
@@ -1666,9 +1716,8 @@ namespace CatchCapture.Utilities
         public List<string> GetAllTags()
         {
             var tags = new List<string>();
-            using (var connection = new SqliteConnection($"Data Source={DbPath}"))
+            using (var connection = CreateNoteConnection())
             {
-                connection.Open();
                 string sql = "SELECT Name FROM Tags ORDER BY Name ASC";
                 using (var command = new SqliteCommand(sql, connection))
                 using (var reader = command.ExecuteReader())
@@ -1685,9 +1734,8 @@ namespace CatchCapture.Utilities
         public List<Category> GetAllCategories()
         {
             var categories = new List<Category>();
-            using (var connection = new SqliteConnection($"Data Source={DbPath}"))
+            using (var connection = CreateNoteConnection())
             {
-                connection.Open();
                 string sql = "SELECT Id, Name, Color FROM Categories ORDER BY Id ASC";
                 using (var command = new SqliteCommand(sql, connection))
                 using (var reader = command.ExecuteReader())
@@ -1710,9 +1758,8 @@ namespace CatchCapture.Utilities
         {
             if (string.IsNullOrWhiteSpace(name)) return;
 
-            using (var connection = new SqliteConnection($"Data Source={DbPath}"))
+            using (var connection = CreateNoteConnection())
             {
-                connection.Open();
                 
                 // [Fix] Check for existence first to provide better behavior than IGNORE
                 string checkSql = "SELECT COUNT(*) FROM Categories WHERE Name = $name";
@@ -1742,34 +1789,37 @@ namespace CatchCapture.Utilities
         {
             if (id == 1) return; // Prevent deleting default category
 
-            using (var connection = new SqliteConnection($"Data Source={DbPath}"))
+            using (var connection = CreateNoteConnection())
             {
-                connection.Open();
                 _isNoteDirty = true;
-                // Move notes to default category (Id=1) before deleting
-                string updateSql = "UPDATE Notes SET CategoryId = 1 WHERE CategoryId = $id;";
-                using (var command = new SqliteCommand(updateSql, connection))
+                using (var transaction = connection.BeginTransaction())
                 {
-                    command.Parameters.AddWithValue("$id", id);
-                    command.ExecuteNonQuery();
+                    // Move notes to default category (Id=1) before deleting
+                    string updateSql = "UPDATE Notes SET CategoryId = 1 WHERE CategoryId = $id;";
+                    using (var command = new SqliteCommand(updateSql, connection, transaction))
+                    {
+                        command.Parameters.AddWithValue("$id", id);
+                        command.ExecuteNonQuery();
+                    }
+
+                    string deleteSql = "DELETE FROM Categories WHERE Id = $id;";
+                    using (var command = new SqliteCommand(deleteSql, connection, transaction))
+                    {
+                        command.Parameters.AddWithValue("$id", id);
+                        command.ExecuteNonQuery();
+                    }
+
+                    transaction.Commit();
                 }
 
-                string deleteSql = "DELETE FROM Categories WHERE Id = $id;";
-                using (var command = new SqliteCommand(deleteSql, connection))
-                {
-                    command.Parameters.AddWithValue("$id", id);
-                    command.ExecuteNonQuery();
-                }
-                
                 // [Fix] Ensure category change is synced to cloud immediately
                 SyncToCloud(true);
             }
         }
         public Category? GetCategory(long id)
         {
-            using (var connection = new SqliteConnection($"Data Source={DbPath}"))
+            using (var connection = CreateNoteConnection())
             {
-                connection.Open();
                 string sql = "SELECT Id, Name, Color FROM Categories WHERE Id = $id";
                 using (var command = new SqliteCommand(sql, connection))
                 {
@@ -1792,9 +1842,8 @@ namespace CatchCapture.Utilities
         }
         public string? GetConfig(string key)
         {
-            using (var connection = new SqliteConnection($"Data Source={DbPath}"))
+            using (var connection = CreateNoteConnection())
             {
-                connection.Open();
                 using (var command = new SqliteCommand("SELECT Value FROM Configuration WHERE Key = @key", connection))
                 {
                     command.Parameters.AddWithValue("@key", key);
@@ -1806,9 +1855,8 @@ namespace CatchCapture.Utilities
 
         public void SetConfig(string key, string? value)
         {
-            using (var connection = new SqliteConnection($"Data Source={DbPath}"))
+            using (var connection = CreateNoteConnection())
             {
-                connection.Open();
                 using (var command = new SqliteCommand(@"
                     INSERT INTO Configuration (Key, Value) VALUES (@key, @value)
                     ON CONFLICT(Key) DO UPDATE SET Value = @value", connection))
@@ -1823,9 +1871,8 @@ namespace CatchCapture.Utilities
         public string? GetExistingImageByHash(string hash)
         {
             if (string.IsNullOrEmpty(hash)) return null;
-            using (var connection = new SqliteConnection($"Data Source={DbPath}"))
+            using (var connection = CreateNoteConnection())
             {
-                connection.Open();
                 string sql = "SELECT FilePath FROM NoteImages WHERE FileHash = $hash LIMIT 1";
                 using (var command = new SqliteCommand(sql, connection))
                 {
@@ -1856,33 +1903,41 @@ namespace CatchCapture.Utilities
             }
         }
 
+        public static bool IsImageReferencedInConnection(SqliteConnection connection, string fileName, long excludeNoteId = -1)
+        {
+            string sql = "SELECT COUNT(*) FROM NoteImages WHERE FilePath = $path AND NoteId != $excludeId";
+            using (var cmd = new SqliteCommand(sql, connection))
+            {
+                cmd.Parameters.AddWithValue("$path", fileName);
+                cmd.Parameters.AddWithValue("$excludeId", excludeNoteId);
+                return (long)cmd.ExecuteScalar()! > 0;
+            }
+        }
+
+        public static bool IsAttachmentReferencedInConnection(SqliteConnection connection, string fileName, long excludeNoteId = -1)
+        {
+            string sql = "SELECT COUNT(*) FROM NoteAttachments WHERE FilePath = $path AND NoteId != $excludeId";
+            using (var cmd = new SqliteCommand(sql, connection))
+            {
+                cmd.Parameters.AddWithValue("$path", fileName);
+                cmd.Parameters.AddWithValue("$excludeId", excludeNoteId);
+                return (long)cmd.ExecuteScalar()! > 0;
+            }
+        }
+
         public bool IsImageReferenced(string fileName, long excludeNoteId = -1)
         {
-            using (var connection = new SqliteConnection($"Data Source={DbPath}"))
+            using (var connection = CreateNoteConnection())
             {
-                connection.Open();
-                string sql = "SELECT COUNT(*) FROM NoteImages WHERE FilePath = $path AND NoteId != $excludeId";
-                using (var cmd = new SqliteCommand(sql, connection))
-                {
-                    cmd.Parameters.AddWithValue("$path", fileName);
-                    cmd.Parameters.AddWithValue("$excludeId", excludeNoteId);
-                    return (long)cmd.ExecuteScalar()! > 0;
-                }
+                return IsImageReferencedInConnection(connection, fileName, excludeNoteId);
             }
         }
 
         public bool IsAttachmentReferenced(string fileName, long excludeNoteId = -1)
         {
-            using (var connection = new SqliteConnection($"Data Source={DbPath}"))
+            using (var connection = CreateNoteConnection())
             {
-                connection.Open();
-                string sql = "SELECT COUNT(*) FROM NoteAttachments WHERE FilePath = $path AND NoteId != $excludeId";
-                using (var cmd = new SqliteCommand(sql, connection))
-                {
-                    cmd.Parameters.AddWithValue("$path", fileName);
-                    cmd.Parameters.AddWithValue("$excludeId", excludeNoteId);
-                    return (long)cmd.ExecuteScalar()! > 0;
-                }
+                return IsAttachmentReferencedInConnection(connection, fileName, excludeNoteId);
             }
         }
         public async Task<long> SaveNoteAsync(SaveNoteRequest request)
@@ -1971,7 +2026,7 @@ namespace CatchCapture.Utilities
                                         hash = BitConverter.ToString(md5.ComputeHash(ms)).Replace("-", "").ToLowerInvariant();
                                     }
 
-                                    string? existing = GetExistingImageByHash(hash);
+                                    string? existing = GetExistingImageByHashInTransaction(hash, connection, transaction);
                                     if (existing != null)
                                     {
                                         savedImages.Add((existing, hash));
@@ -2175,9 +2230,8 @@ namespace CatchCapture.Utilities
 
         public void MergeNotesFromBackup(string sourceDbPath, string sourceImgDir, string sourceAttachDir, Action<string>? onProgress = null)
         {
-            using (var targetConn = new SqliteConnection($"Data Source={DbPath}"))
+            using (var targetConn = CreateNoteConnection())
             {
-                targetConn.Open();
                 using (var transaction = targetConn.BeginTransaction())
                 {
                     try
@@ -2300,9 +2354,9 @@ namespace CatchCapture.Utilities
                                         while (reader.Read())
                                         {
                                             string relPath = reader.GetString(0);
-                                            string sourceFullPath = Path.Combine(sourceImgDir, relPath);
+                                            string? sourceFullPath = ResolveSafeRelativePath(sourceImgDir, relPath);
                                             
-                                            if (File.Exists(sourceFullPath))
+                                            if (sourceFullPath != null && File.Exists(sourceFullPath))
                                             {
                                                 string hash = reader.IsDBNull(2) ? ComputeHash(sourceFullPath) : reader.GetString(2);
                                                 
@@ -2317,7 +2371,8 @@ namespace CatchCapture.Utilities
                                                 else
                                                 {
                                                     string destRelPath = GetUniqueRelativePath(targetImgDir, relPath);
-                                                    string destFullPath = Path.Combine(targetImgDir, destRelPath);
+                                                    string? destFullPath = ResolveSafeRelativePath(targetImgDir, destRelPath);
+                                                    if (destFullPath == null) continue;
                                                     
                                                     string? destDir = Path.GetDirectoryName(destFullPath);
                                                     if (!string.IsNullOrEmpty(destDir) && !Directory.Exists(destDir)) Directory.CreateDirectory(destDir);
@@ -2370,12 +2425,13 @@ namespace CatchCapture.Utilities
                                         while (reader.Read())
                                         {
                                             string relPath = reader.GetString(0);
-                                            string sourceFullPath = Path.Combine(sourceAttachDir, relPath);
+                                            string? sourceFullPath = ResolveSafeRelativePath(sourceAttachDir, relPath);
 
-                                            if (File.Exists(sourceFullPath))
+                                            if (sourceFullPath != null && File.Exists(sourceFullPath))
                                             {
                                                 string destRelPath = GetUniqueRelativePath(targetAttachDir, relPath);
-                                                string destFullPath = Path.Combine(targetAttachDir, destRelPath);
+                                                string? destFullPath = ResolveSafeRelativePath(targetAttachDir, destRelPath);
+                                                if (destFullPath == null) continue;
 
                                                 string? destDir = Path.GetDirectoryName(destFullPath);
                                                 if (!string.IsNullOrEmpty(destDir) && !Directory.Exists(destDir)) Directory.CreateDirectory(destDir);
@@ -2534,16 +2590,16 @@ namespace CatchCapture.Utilities
                 {
                     wheres.Add("CreatedAt <= $dateTo");
                 }
-                if (!string.IsNullOrEmpty(fileType) && fileType != "전체")
+                if (!string.IsNullOrEmpty(fileType) && fileType != "ALL" && fileType != "전체")
                 {
-                    if (fileType.Contains("이미지"))
+                    if (fileType == "IMAGE" || fileType.Contains("이미지"))
                         wheres.Add("(FileName LIKE '%.png' OR FileName LIKE '%.jpg' OR FileName LIKE '%.jpeg' OR FileName LIKE '%.webp' OR FileName LIKE '%.bmp' OR FileName LIKE '%.gif')");
-                    else if (fileType.Contains("미디어"))
+                    else if (fileType == "MEDIA" || fileType.Contains("미디어"))
                         wheres.Add("(FileName LIKE '%.mp4' OR FileName LIKE '%.mp3')");
                 }
 
                 string whereClause = wheres.Count > 0 ? " WHERE " + string.Join(" AND ", wheres) : "";
-                string pagination = limit > 0 ? $" LIMIT {limit} OFFSET {offset}" : "";
+                string pagination = limit > 0 ? " LIMIT $limit OFFSET $offset" : "";
                 string sql = $"SELECT Id, FileName, FilePath, SourceApp, SourceTitle, IsFavorite, Status, FileSize, Resolution, CreatedAt, OriginalFilePath, IsPinned, Memo FROM Captures {whereClause} ORDER BY IsPinned DESC, CreatedAt DESC{pagination}";
 
                 using (var command = new SqliteCommand(sql, connection))
@@ -2551,6 +2607,11 @@ namespace CatchCapture.Utilities
                     if (!string.IsNullOrEmpty(search)) command.Parameters.AddWithValue("$search", $"%{search}%");
                     if (dateFrom.HasValue) command.Parameters.AddWithValue("$dateFrom", dateFrom.Value.ToString("yyyy-MM-dd 00:00:00"));
                     if (dateTo.HasValue) command.Parameters.AddWithValue("$dateTo", dateTo.Value.ToString("yyyy-MM-dd 23:59:59"));
+                    if (limit > 0)
+                    {
+                        command.Parameters.AddWithValue("$limit", limit);
+                        command.Parameters.AddWithValue("$offset", Math.Max(0, offset));
+                    }
                     
                     using (var reader = command.ExecuteReader())
                     {
@@ -2597,14 +2658,14 @@ namespace CatchCapture.Utilities
                     else if (filter == "Recent6Months") wheres.Add("CreatedAt >= date('now', 'localtime', '-6 months')");
                 }
 
-                if (!string.IsNullOrEmpty(search)) wheres.Add("(FileName LIKE $search OR SourceApp LIKE $search OR SourceTitle LIKE $search)");
+                if (!string.IsNullOrEmpty(search)) wheres.Add("(FileName LIKE $search OR SourceApp LIKE $search OR SourceTitle LIKE $search OR Memo LIKE $search)");
                 if (dateFrom.HasValue) wheres.Add("CreatedAt >= $dateFrom");
                 if (dateTo.HasValue) wheres.Add("CreatedAt <= $dateTo");
-                if (!string.IsNullOrEmpty(fileType) && fileType != "전체")
+                if (!string.IsNullOrEmpty(fileType) && fileType != "ALL" && fileType != "전체")
                 {
-                    if (fileType.Contains("이미지"))
+                    if (fileType == "IMAGE" || fileType.Contains("이미지"))
                         wheres.Add("(FileName LIKE '%.png' OR FileName LIKE '%.jpg' OR FileName LIKE '%.jpeg' OR FileName LIKE '%.webp' OR FileName LIKE '%.bmp' OR FileName LIKE '%.gif')");
-                    else if (fileType.Contains("미디어"))
+                    else if (fileType == "MEDIA" || fileType.Contains("미디어"))
                         wheres.Add("(FileName LIKE '%.mp4' OR FileName LIKE '%.mp3')");
                 }
 
@@ -2757,26 +2818,42 @@ namespace CatchCapture.Utilities
         #endregion
         public void EmptyTrash()
         {
-            using (var connection = new SqliteConnection($"Data Source={HistoryDbPath}"))
+            var filesToDelete = new List<string>();
+            using (var connection = CreateHistoryConnection())
             {
-                connection.Open();
-                _isHistoryDirty = true;
-                var trashIds = new List<long>();
-                using (var cmd = new SqliteCommand("SELECT Id FROM Captures WHERE Status = 1", connection))
+                using (var transaction = connection.BeginTransaction())
                 {
+                    using (var cmd = new SqliteCommand("SELECT FilePath, OriginalFilePath FROM Captures WHERE Status = 1", connection, transaction))
                     using (var reader = cmd.ExecuteReader())
                     {
                         while (reader.Read())
                         {
-                            trashIds.Add(reader.GetInt64(0));
+                            string? path = reader.IsDBNull(0) ? null : reader.GetString(0);
+                            string? originalPath = reader.IsDBNull(1) ? null : reader.GetString(1);
+                            if (!string.IsNullOrEmpty(path)) filesToDelete.Add(path);
+                            if (!string.IsNullOrEmpty(originalPath) && originalPath != path) filesToDelete.Add(originalPath);
                         }
                     }
-                }
 
-                foreach (var id in trashIds)
-                {
-                    DeleteCapture(id, true);
+                    using (var cmd = new SqliteCommand("DELETE FROM Captures WHERE Status = 1", connection, transaction))
+                    {
+                        cmd.ExecuteNonQuery();
+                    }
+
+                    transaction.Commit();
+                    _isHistoryDirty = true;
                 }
+            }
+
+            foreach (var filePath in filesToDelete.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    if (File.Exists(filePath)) File.Delete(filePath);
+                    string thumbPath = filePath + ".preview.png";
+                    if (File.Exists(thumbPath)) File.Delete(thumbPath);
+                }
+                catch { }
             }
         }
         public void TogglePinCapture(long id)
@@ -2988,7 +3065,9 @@ namespace CatchCapture.Utilities
                 string tempBackup = targetPath + ".bak";
                 if (File.Exists(targetPath)) File.Copy(targetPath, tempBackup, true);
 
-                // 1. 로컬 복원
+                // WAL/SHM 잔여 파일 제거 후 1. 로컬 복원
+                try { if (File.Exists(targetPath + "-wal")) File.Delete(targetPath + "-wal"); } catch { }
+                try { if (File.Exists(targetPath + "-shm")) File.Delete(targetPath + "-shm"); } catch { }
                 File.Copy(backupPath, targetPath, true);
                 
                 // 2. 클라우드에 복원 내용 즉시 반영 (재시작 시 덮어쓰기 방지)
@@ -2999,10 +3078,14 @@ namespace CatchCapture.Utilities
                     {
                         Directory.CreateDirectory(cloudDir);
                     }
-                    File.Copy(backupPath, cloudTargetPath, true);
+                    string cloudTmp = cloudTargetPath + ".tmp";
+                    File.Copy(backupPath, cloudTmp, true);
+                    File.Move(cloudTmp, cloudTargetPath, overwrite: true);
                 }
-                catch
+                catch (Exception ex)
                 {
+                    CloudSaveFailed?.Invoke(this, $"클라우드 복원 반영 실패: {ex.Message}");
+                    throw;
                 }
             }
             catch
@@ -3054,20 +3137,46 @@ namespace CatchCapture.Utilities
             string tempExtractPath = Path.Combine(Path.GetTempPath(), "CatchCapture_Import_Temp_" + Guid.NewGuid().ToString("N"));
             try
             {
-                System.IO.Compression.ZipFile.ExtractToDirectory(zipPath, tempExtractPath);
+                // Zip Slip 방지: 엔트리 경로가 tempExtractPath 내부에 있는지 검증하며 압축 해제
+                Directory.CreateDirectory(tempExtractPath);
+                string normalizedExtractRoot = Path.GetFullPath(tempExtractPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                using (var archive = System.IO.Compression.ZipFile.OpenRead(zipPath))
+                {
+                    foreach (var entry in archive.Entries)
+                    {
+                        if (string.IsNullOrEmpty(entry.Name)) continue; // directory entry
+                        string destPath = Path.GetFullPath(Path.Combine(normalizedExtractRoot, entry.FullName));
+                        if (!destPath.StartsWith(normalizedExtractRoot, StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new InvalidDataException($"Unsafe zip entry path: {entry.FullName}");
+                        }
+                        string? entryDir = Path.GetDirectoryName(destPath);
+                        if (!string.IsNullOrEmpty(entryDir) && !Directory.Exists(entryDir))
+                        {
+                            Directory.CreateDirectory(entryDir);
+                        }
+                        using var entryStream = entry.Open();
+                        using var fs = new FileStream(destPath, FileMode.Create, FileAccess.Write);
+                        entryStream.CopyTo(fs);
+                    }
+                }
 
                 // 3. Merge DB Logic
                 string importedDbPath = Path.Combine(tempExtractPath, "notedb", "catch_notes.db");
                 
-                // If local DB exists, we MERGE. If not, we just copy.
+                // If local DB exists, we MERGE. If not, we copy to local DB.
                 if (File.Exists(DbPath))
                 {
                     MergeNotesFromBackup(importedDbPath, Path.Combine(tempExtractPath, "img"), Path.Combine(tempExtractPath, "attachments"));
                 }
                 else
                 {
-                    // Copy entire structure if fresh
-                    CopyDirectory(tempExtractPath, targetDir, null);
+                    if (File.Exists(importedDbPath))
+                    {
+                        string? localDir = Path.GetDirectoryName(DbPath);
+                        if (!string.IsNullOrEmpty(localDir) && !Directory.Exists(localDir)) Directory.CreateDirectory(localDir);
+                        File.Copy(importedDbPath, DbPath, true);
+                    }
                 }
 
                 // 4. Copy Resources (img/attachments) - Always merge/overwrite
@@ -3084,9 +3193,25 @@ namespace CatchCapture.Utilities
                 {
                     CopyDirectory(importedAttach, targetAttach, null);
                 }
-                
-                // Refresh
-                Reload();
+
+                // 5. Push merged local DB to cloud BEFORE Reload(), otherwise SyncFromCloudToLocal overwrites local changes!
+                _isNoteDirty = true;
+                CheckpointDatabase(_localDbPath);
+                SqliteConnection.ClearAllPools();
+                if (!IsOfflineMode && !string.IsNullOrEmpty(_cloudDbPath))
+                {
+                    string? cloudDir = Path.GetDirectoryName(_cloudDbPath);
+                    if (!string.IsNullOrEmpty(cloudDir) && !Directory.Exists(cloudDir)) Directory.CreateDirectory(cloudDir);
+                    string cloudTmp = _cloudDbPath + ".tmp";
+                    File.Copy(_localDbPath, cloudTmp, true);
+                    File.Move(cloudTmp, _cloudDbPath, overwrite: true);
+                }
+
+                // Refresh local DB schema & lock without clobbering merged data
+                InitializePaths();
+                InitializeDatabase();
+                InitializeHistoryDatabase();
+                CheckAndCreateLock();
             }
             finally
             {

@@ -203,15 +203,32 @@ namespace CatchCapture.Utilities
                 Parents = new List<string> { "root" }
             };
 
-            FilesResource.CreateMediaUpload request;
-            using (var stream = new FileStream(imagePath, FileMode.Open))
+            string mimeType = Path.GetExtension(imagePath).ToLowerInvariant() switch
             {
-                request = _service!.Files.Create(fileMetadata, stream, "image/png");
+                ".jpg" or ".jpeg" => "image/jpeg",
+                ".webp" => "image/webp",
+                ".gif" => "image/gif",
+                ".bmp" => "image/bmp",
+                _ => "image/png"
+            };
+
+            FilesResource.CreateMediaUpload request;
+            using (var stream = new FileStream(imagePath, FileMode.Open, FileAccess.Read))
+            {
+                request = _service!.Files.Create(fileMetadata, stream, mimeType);
                 request.Fields = "id, webViewLink, webContentLink";
-                await request.UploadAsync();
+                var progress = await request.UploadAsync();
+                if (progress.Status != Google.Apis.Upload.UploadStatus.Completed)
+                {
+                    throw progress.Exception ?? new Exception($"Google Drive upload failed: {progress.Status}");
+                }
             }
 
             var file = request.ResponseBody;
+            if (file == null || string.IsNullOrEmpty(file.Id))
+            {
+                throw new Exception("Google Drive upload returned no file metadata.");
+            }
             
             await _service.Permissions.Create(new Google.Apis.Drive.v3.Data.Permission
             {

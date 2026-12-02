@@ -159,71 +159,76 @@ namespace CatchCapture
             return border;
         }
 
+        private bool _isSwitchingCapture;
+
         private async Task SwitchToCapture(int newIndex)
         {
+            if (_isSwitchingCapture) return;
             if (allCaptures == null || newIndex < 0 || newIndex >= allCaptures.Count) return;
 
-            // 이전 인덱스 저장
-            int oldIndex = imageIndex;
-
-            // 현재 이미지의 드로잉 레이어 저장 (다른 이미지로 전환하기 전에)
-            if (drawingLayers.Count > 0)
+            _isSwitchingCapture = true;
+            try
             {
-                captureDrawingLayers[oldIndex] = drawingLayers.Select(layer => new CatchCapture.Models.DrawingLayer
+                // 이전 인덱스 저장
+                int oldIndex = imageIndex;
+
+                // 현재 이미지의 드로잉 레이어 전체 속성 보존 저장
+                if (drawingLayers.Count > 0)
                 {
-                    Type = layer.Type,
-                    Points = layer.Points?.ToArray() ?? Array.Empty<System.Windows.Point>(),
-                    Color = layer.Color,
-                    Thickness = layer.Thickness,
-                    IsErased = layer.IsErased
-                }).ToList();
-            }
-            else
-            {
-                captureDrawingLayers[oldIndex] = new List<CatchCapture.Models.DrawingLayer>();
-            }
-
-            // 새 이미지로 전환
-            imageIndex = newIndex;
-            var newCapture = allCaptures[newIndex];
-            originalImage = await newCapture.GetOriginalImageAsync();
-            currentImage = originalImage;
-
-            // Undo/Redo 스택 초기화
-            undoStack.Clear();
-            redoStack.Clear();
-            UpdateUndoRedoButtons();
-
-            // 새 이미지의 드로잉 레이어 로드 (저장된 게 있으면 복원, 없으면 빈 리스트)
-            if (captureDrawingLayers.ContainsKey(newIndex))
-            {
-                drawingLayers = captureDrawingLayers[newIndex].Select(layer => new CatchCapture.Models.DrawingLayer
+                    captureDrawingLayers[oldIndex] = drawingLayers.Select(layer => layer.Clone()).ToList();
+                }
+                else
                 {
-                    Type = layer.Type,
-                    Points = layer.Points?.ToArray() ?? Array.Empty<System.Windows.Point>(),
-                    Color = layer.Color,
-                    Thickness = layer.Thickness,
-                    IsErased = layer.IsErased
-                }).ToList();
-            }
-            else
-            {
-                drawingLayers = new List<CatchCapture.Models.DrawingLayer>();
-            }
+                    captureDrawingLayers[oldIndex] = new List<CatchCapture.Models.DrawingLayer>();
+                }
 
-            // 이미지 업데이트 (저장된 드로잉 레이어 포함)
-            currentImage = CatchCapture.Utilities.LayerRenderer.RenderLayers(originalImage, drawingLayers);
-            
-            // allCaptures에도 업데이트 (메인창 리스트에 반영)
-            if (allCaptures != null && newIndex >= 0 && newIndex < allCaptures.Count)
-            {
-                allCaptures[newIndex].Image = currentImage;
-            }
-            
-            UpdatePreviewImage();
+                // 기존 캔버스의 편집 UI 요소 제거 (PreviewImage 보존)
+                DeselectObject();
+                foreach (var el in drawnElements)
+                {
+                    ImageCanvas.Children.Remove(el);
+                }
+                drawnElements.Clear();
 
-            // 리스트에서 선택 상태 업데이트
-            UpdateCaptureListSelection(oldIndex, newIndex);
+                // 새 이미지로 전환
+                imageIndex = newIndex;
+                var newCapture = allCaptures[newIndex];
+                originalImage = await newCapture.GetOriginalImageAsync();
+                currentImage = originalImage;
+
+                // Undo/Redo 스택 초기화
+                undoStack.Clear();
+                redoStack.Clear();
+                UpdateUndoRedoButtons();
+
+                // 새 이미지의 드로잉 레이어 로드 (전체 속성 복원)
+                if (captureDrawingLayers.ContainsKey(newIndex))
+                {
+                    drawingLayers = captureDrawingLayers[newIndex].Select(layer => layer.Clone()).ToList();
+                }
+                else
+                {
+                    drawingLayers = new List<CatchCapture.Models.DrawingLayer>();
+                }
+
+                // 이미지 업데이트 (저장된 드로잉 레이어 포함)
+                currentImage = CatchCapture.Utilities.LayerRenderer.RenderLayers(originalImage, drawingLayers);
+                
+                // allCaptures에도 업데이트 (메인창 리스트에 반영)
+                if (allCaptures != null && newIndex >= 0 && newIndex < allCaptures.Count)
+                {
+                    allCaptures[newIndex].Image = currentImage;
+                }
+                
+                UpdatePreviewImage();
+
+                // 리스트에서 선택 상태 업데이트
+                UpdateCaptureListSelection(oldIndex, newIndex);
+            }
+            finally
+            {
+                _isSwitchingCapture = false;
+            }
         }
 
         private void UpdateCaptureListSelection(int oldIndex, int newIndex)

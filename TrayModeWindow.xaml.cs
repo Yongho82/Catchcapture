@@ -30,6 +30,7 @@ namespace CatchCapture
             mainWindow = owner;
             
             // 설정 로드 및 초기화
+            Settings.SettingsChanged += OnSettingsChanged;
             LoadSettings();
             
             // 창 위치 설정
@@ -69,10 +70,10 @@ namespace CatchCapture
 
         private void PositionWindow()
         {
-            // 주 모니터의 작업 영역 가져오기
-            var workArea = SystemParameters.WorkArea;
+            var cursor = System.Windows.Forms.Cursor.Position;
+            var workArea = CatchCapture.Utilities.DisplayCoordinateHelper.GetMonitorWorkAreaDipFromScreenPoint(this, cursor.X, cursor.Y);
             
-            // 트레이 모드는 기존처럼 우측 하단 (트레이 아이콘 근처)에 배치
+            // 트레이 모드는 커서가 위치한 모니터의 우측 하단 (트레이 아이콘 근처)에 배치
             this.Left = workArea.Right - this.Width - 5;
             this.Top = workArea.Bottom - this.Height - 5;
         }
@@ -247,8 +248,6 @@ namespace CatchCapture
         {
             this.Hide();
             mainWindow.TriggerSettings();
-            this.Hide();
-            mainWindow.TriggerSettings();
         }
 
         private void FoldButton_Click(object sender, RoutedEventArgs e)
@@ -398,8 +397,8 @@ namespace CatchCapture
             
             int newHeight = baseHeight + iconsHeight;
             
-            // 최소/최대 높이 제한 (화면 높이의 90%까지)
-            var workArea = SystemParameters.WorkArea;
+            // 최소/최대 높이 제한 (현재 모니터 높이의 90%까지)
+            var workArea = CatchCapture.Utilities.DisplayCoordinateHelper.GetMonitorWorkAreaDip(this);
             int maxHeight = (int)(workArea.Height * 0.9);
             newHeight = Math.Max(200, Math.Min(newHeight, maxHeight));
             
@@ -743,47 +742,6 @@ namespace CatchCapture
             
             return menu;
         }
-
-        private ContextMenu CreateEdgeContextMenu()
-        {
-            var menu = new ContextMenu();
-            if (this.TryFindResource("DarkContextMenu") is Style darkMenu)
-                menu.Style = darkMenu;
-
-            var items = new (string HeaderKey, int Radius, string Emoji)[]
-            {
-                ("EdgeSoft", 12, "🫧"),
-                ("EdgeSmooth", 25, "📱"),
-                ("EdgeClassic", 50, "🍪"),
-                ("EdgeCapsule", 100, "💊"),
-                ("EdgeCircle", 999, "🌕")
-            };
-
-            foreach (var t in items)
-            {
-                var mi = new MenuItem { 
-                    Header = $"{t.Emoji} {LocalizationManager.Get(t.HeaderKey)}",
-                    Tag = t.Radius.ToString()
-                };
-                if (this.TryFindResource("DarkMenuItem") is Style darkItem)
-                    mi.Style = darkItem;
-                
-                mi.Click += async (s, e) =>
-                {
-                    if (settings != null)
-                    {
-                        settings.EdgeCaptureRadius = t.Radius;
-                        Settings.Save(settings);
-                    }
-                    this.Hide();
-                    await mainWindow.StartAreaCaptureAsync(t.Radius);
-                };
-                menu.Items.Add(mi);
-            }
-
-            return menu;
-        }
-
 
         private Button CreateRemoveButton(string iconName)
         {
@@ -1347,9 +1305,7 @@ namespace CatchCapture
                 if (string.IsNullOrEmpty(path)) return null;
                 using DrawingIcon? icon = DrawingIcon.ExtractAssociatedIcon(path);
                 if (icon == null) return null;
-                var bmp = icon.ToBitmap();
-                var hbitmap = bmp.GetHbitmap();
-                var source = Imaging.CreateBitmapSourceFromHBitmap(hbitmap, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromWidthAndHeight(24, 24));
+                var source = CatchCapture.Utilities.ScreenCaptureUtility.CreateBitmapSourceFromIcon(icon, 24, 24);
                 return new WpfImage { Source = source, Width = 24, Height = 24, SnapsToDevicePixels = true };
             }
             catch { return null; }
@@ -1393,21 +1349,7 @@ namespace CatchCapture
 
         private void HandleAppClick(ExternalAppShortcut app)
         {
-            try
-            {
-                var psi = new ProcessStartInfo
-                {
-                    FileName = string.IsNullOrWhiteSpace(app.TargetPath) ? app.DisplayName : app.TargetPath,
-                    WorkingDirectory = string.IsNullOrWhiteSpace(app.WorkingDirectory) ? null : app.WorkingDirectory,
-                    Arguments = string.IsNullOrWhiteSpace(app.Arguments) ? null : app.Arguments,
-                    UseShellExecute = true
-                };
-                Process.Start(psi);
-            }
-            catch (Exception ex)
-            {
-                CatchCapture.CustomMessageBox.Show($"앱 실행 실패: {ex.Message}");
-            }
+            CatchCapture.Utilities.QuickAppLauncherHelper.LaunchShortcut(app, msg => $"앱 실행 실패: {msg}");
         }
 
         private void RemoveApp(ExternalAppShortcut app)
@@ -1438,231 +1380,18 @@ namespace CatchCapture
             return trimmed.Length <= maxLen ? trimmed : trimmed.Substring(0, maxLen) + "…";
         }
 
-        private async Task<ExternalAppShortcut?> OpenAppPickerAsync()
+        private Task<ExternalAppShortcut?> OpenAppPickerAsync()
         {
-            return await Task.Run(() =>
-            {
-                try
-                {
-                    var entries = EnumerateInstalledApplications();
-                    // 간단한 선택 창 구성
-                    ExternalAppShortcut? result = null;
-                    Application.Current.Dispatcher.Invoke(() =>
-                    {
-                        var win = new Window
-                        {
-                            Title = "애플리케이션 선택",
-                            Width = 420,
-                            Height = 560,
-                            WindowStartupLocation = WindowStartupLocation.CenterOwner,
-                            Owner = this,
-                            ResizeMode = ResizeMode.CanResizeWithGrip
-                        };
-                        var grid = new Grid();
-                        // 0: 헤더(필터), 1: 리스트, 2: 버튼바
-                        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-                        grid.RowDefinitions.Add(new RowDefinition());
-                        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-                        // 헤더: 정렬 토글
-                        var header = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(8,8,8,0), HorizontalAlignment = HorizontalAlignment.Right };
-                        var sortBtn = new Button { Content = "가나다순 ▲", Padding = new Thickness(10,2,10,2), Height = 26, MinWidth = 96 };
-                        header.Children.Add(sortBtn);
-                        Grid.SetRow(header, 0);
-                        grid.Children.Add(header);
-
-                        // 리스트
-                        var list = new ListBox { Margin = new Thickness(8) };
-                        Grid.SetRow(list, 1);
-                        grid.Children.Add(list);
-
-                        // 정렬/새로고침 로직
-                        bool asc = true;
-                        void RefreshList()
-                        {
-                            list.Items.Clear();
-                            var seq = asc 
-                                ? entries.OrderBy(t => t.Item1, StringComparer.CurrentCultureIgnoreCase)
-                                : entries.OrderByDescending(t => t.Item1, StringComparer.CurrentCultureIgnoreCase);
-                            foreach (var e in seq)
-                            {
-                                var sp = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(4) };
-                                var img = CreateImageFromPath(e.Item3);
-                                if (img != null) sp.Children.Add(img);
-                                sp.Children.Add(new TextBlock { Text = e.Item1, Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center });
-                                var li = new ListBoxItem { Content = sp, Tag = e };
-                                list.Items.Add(li);
-                            }
-                            sortBtn.Content = asc ? "가나다순 ▲" : "가나다순 ▼";
-                        }
-                        sortBtn.Click += (ss, ee) => { asc = !asc; RefreshList(); };
-                        RefreshList();
-
-                        // 버튼 바
-                        var bottom = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(8) };
-                        var browse = new Button { Content = "찾아보기…", Margin = new Thickness(0, 0, 8, 0) };
-                        var ok = new Button { Content = "확인", IsDefault = true };
-                        var cancel = new Button { Content = "취소", IsCancel = true, Margin = new Thickness(8,0,0,0) };
-                        bottom.Children.Add(browse);
-                        bottom.Children.Add(ok);
-                        bottom.Children.Add(cancel);
-                        Grid.SetRow(bottom, 2);
-                        grid.Children.Add(bottom);
-                        win.Content = grid;
-
-                        browse.Click += (s, e) =>
-                        {
-                            var ofd = new OpenFileDialog
-                            {
-                                Title = "실행 파일/바로가기 선택",
-                                Filter = "Programs|*.exe;*.lnk|All|*.*"
-                            };
-                            if (ofd.ShowDialog(win) == true)
-                            {
-                                var name = System.IO.Path.GetFileNameWithoutExtension(ofd.FileName);
-                                result = new ExternalAppShortcut { DisplayName = name, TargetPath = ofd.FileName };
-                                win.DialogResult = true;
-                                win.Close();
-                            }
-                        };
-                        ok.Click += (s, e) =>
-                        {
-                            if (list.SelectedItem is ListBoxItem lbi && lbi.Tag is object)
-                            {
-                                try
-                                {
-                                    var t = ((System.ValueTuple<string, string, string>)lbi.Tag);
-                                    result = new ExternalAppShortcut { DisplayName = t.Item1, TargetPath = t.Item2, IconPath = t.Item3 };
-                                    win.DialogResult = true;
-                                    win.Close();
-                                }
-                                catch { /* ignore invalid selection */ }
-                            }
-                        };
-                        win.ShowDialog();
-                    });
-                    return result;
-                }
-                catch { return null; }
-            });
-        }
-
-        private List<(string, string, string)> EnumerateInstalledApplications()
-        {
-            var result = new List<(string, string, string)>();
-            try
-            {
-                // 64/32비트, 사용자/컴퓨터 범위 레지스트리 모두 조회
-                var roots = new (RegistryKey root, string path)[]
-                {
-                    (Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
-                    (Registry.CurrentUser, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
-                    (Registry.LocalMachine, @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
-                    (Registry.CurrentUser, @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
-                };
-
-                foreach (var (root, path) in roots)
-                {
-                    using var key = root.OpenSubKey(path);
-                    if (key == null) continue;
-                    foreach (var sub in key.GetSubKeyNames())
-                    {
-                        using var appKey = key.OpenSubKey(sub);
-                        if (appKey == null) continue;
-
-                        string? name = appKey.GetValue("DisplayName") as string;
-                        if (string.IsNullOrWhiteSpace(name)) continue;
-
-                        // 필터: 업데이트/핫픽스 등 제외 (선택)
-                        var systemComponent = appKey.GetValue("SystemComponent");
-                        if (systemComponent is int sc && sc == 1) continue;
-
-                        string? displayIcon = appKey.GetValue("DisplayIcon") as string;
-                        string? installLocation = appKey.GetValue("InstallLocation") as string;
-                        string? uninstallString = appKey.GetValue("UninstallString") as string;
-
-                        string exePath = string.Empty;
-                        string iconPath = string.Empty;
-
-                        // 1) DisplayIcon 우선
-                        if (!string.IsNullOrWhiteSpace(displayIcon))
-                        {
-                            iconPath = CleanIconPath(displayIcon);
-                            if (File.Exists(iconPath))
-                            {
-                                if (Path.GetExtension(iconPath).Equals(".exe", StringComparison.OrdinalIgnoreCase))
-                                    exePath = iconPath;
-                            }
-                        }
-
-                        // 2) InstallLocation에서 exe 추정
-                        if (string.IsNullOrEmpty(exePath) && !string.IsNullOrWhiteSpace(installLocation) && Directory.Exists(installLocation))
-                        {
-                            // 가장 큰 exe 하나를 대표 실행파일로 추정
-                            var exes = Directory.EnumerateFiles(installLocation, "*.exe", SearchOption.TopDirectoryOnly)
-                                                .Select(p => new FileInfo(p))
-                                                .OrderByDescending(fi => fi.Length)
-                                                .ToList();
-                            if (exes.Count > 0)
-                            {
-                                exePath = exes[0].FullName;
-                                if (string.IsNullOrEmpty(iconPath)) iconPath = exePath;
-                            }
-                        }
-
-                        // 3) UninstallString에서 경로 추출
-                        if (string.IsNullOrEmpty(exePath) && !string.IsNullOrWhiteSpace(uninstallString))
-                        {
-                            string candidate = ExtractQuotedPath(uninstallString);
-                            if (string.IsNullOrEmpty(candidate)) candidate = uninstallString.Split(' ').FirstOrDefault() ?? string.Empty;
-                            if (File.Exists(candidate))
-                            {
-                                exePath = candidate;
-                                if (string.IsNullOrEmpty(iconPath)) iconPath = exePath;
-                            }
-                        }
-
-                        // 최종 유효성: 이름은 있고, 경로는 exe/lnk 아무거나
-                        if (!string.IsNullOrWhiteSpace(name) && (!string.IsNullOrWhiteSpace(exePath) || !string.IsNullOrWhiteSpace(iconPath)))
-                        {
-                            var pathForLaunch = !string.IsNullOrWhiteSpace(exePath) ? exePath : iconPath;
-                            var pathForIcon = !string.IsNullOrWhiteSpace(iconPath) ? iconPath : exePath;
-                            result.Add((name!, pathForLaunch!, pathForIcon!));
-                        }
-                    }
-                }
-            }
-            catch { }
-
-            // 중복 제거 (표시명+경로 기준)
-            result = result
-                .GroupBy(t => (t.Item1, t.Item2))
-                .Select(g => g.First())
-                .OrderBy(t => t.Item1, StringComparer.CurrentCultureIgnoreCase)
-                .ToList();
-
-            return result;
-        }
-
-        private static string CleanIconPath(string raw)
-        {
-            // 예: "C:\\Program Files\\App\\app.exe,0" → exe 경로만
-            string s = raw.Trim().Trim('"');
-            int comma = s.IndexOf(',');
-            if (comma > 0) s = s.Substring(0, comma);
-            return s;
-        }
-
-        private static string ExtractQuotedPath(string raw)
-        {
-            // 가장 처음 따옴표 구간 추출
-            int first = raw.IndexOf('"');
-            if (first >= 0)
-            {
-                int second = raw.IndexOf('"', first + 1);
-                if (second > first) return raw.Substring(first + 1, second - first - 1);
-            }
-            return string.Empty;
+            return CatchCapture.Utilities.QuickAppLauncherHelper.OpenAppPickerAsync(
+                this,
+                CreateImageFromPath,
+                "애플리케이션 선택",
+                "가나다순 ▲",
+                "가나다순 ▼",
+                "찾아보기…",
+                "확인",
+                "취소",
+                "실행 파일/바로가기 선택");
         }
 
         private WpfImage? CreateImageFromPath(string path)
@@ -1671,9 +1400,7 @@ namespace CatchCapture
             {
                 using DrawingIcon? icon = DrawingIcon.ExtractAssociatedIcon(path);
                 if (icon == null) return null;
-                var bmp = icon.ToBitmap();
-                var hbitmap = bmp.GetHbitmap();
-                var source = Imaging.CreateBitmapSourceFromHBitmap(hbitmap, IntPtr.Zero, Int32Rect.Empty, BitmapSizeOptions.FromWidthAndHeight(20, 20));
+                var source = CatchCapture.Utilities.ScreenCaptureUtility.CreateBitmapSourceFromIcon(icon, 20, 20);
                 return new WpfImage { Source = source, Width = 20, Height = 20 };
             }
             catch { return null; }

@@ -30,11 +30,12 @@ namespace CatchCapture.Recording
             
             System.Diagnostics.Debug.WriteLine($"RecordingInfoOverlay Affinity Result: {result}");
 
-            // 전체 화면 크기로 설정 (RecordingOverlay와 동일하게)
+            // 전체 화면 크기로 설정 (RecordingOverlay와 동일하게, 혼합 DPI 포함)
             this.Left = SystemParameters.VirtualScreenLeft;
             this.Top = SystemParameters.VirtualScreenTop;
             this.Width = SystemParameters.VirtualScreenWidth;
             this.Height = SystemParameters.VirtualScreenHeight;
+            CatchCapture.Utilities.DisplayCoordinateHelper.InstallVirtualScreenSpan(this);
         }
 
         public void UpdateFileSizeText(string text, Rect selectionArea)

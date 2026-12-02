@@ -84,6 +84,12 @@ namespace CatchCapture
             if (_tickerMessages.Length > 0) TxtTicker.Text = _tickerMessages[0];
         }
 
+        protected override void OnClosed(EventArgs e)
+        {
+            try { _tickerTimer?.Stop(); } catch { }
+            base.OnClosed(e);
+        }
+
         private void TitleBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
         {
             if (e.ChangedButton == MouseButton.Left)
@@ -191,23 +197,6 @@ namespace CatchCapture
             {
                 BtnCreateManualBackup.IsEnabled = true;
             }
-        }
-    
-
-        private void DeleteDirectoryContents(string path)
-        {
-            try
-            {
-                foreach (string file in System.IO.Directory.GetFiles(path))
-                {
-                    try { System.IO.File.Delete(file); } catch { }
-                }
-                foreach (string dir in System.IO.Directory.GetDirectories(path))
-                {
-                    try { System.IO.Directory.Delete(dir, true); } catch { }
-                }
-            }
-            catch { }
         }
 
         private void BtnDeleteBackup_Click(object sender, RoutedEventArgs e)

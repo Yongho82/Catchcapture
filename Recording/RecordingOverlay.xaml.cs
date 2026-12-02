@@ -85,11 +85,12 @@ namespace CatchCapture.Recording
         
         private void RecordingOverlay_Loaded(object sender, RoutedEventArgs e)
         {
-            // 모든 모니터를 커버하도록 설정 (VirtualScreen 사용)
+            // 모든 모니터를 커버하도록 설정 (혼합 DPI 포함 물리 가상 화면 일치)
             this.Left = SystemParameters.VirtualScreenLeft;
             this.Top = SystemParameters.VirtualScreenTop;
             this.Width = SystemParameters.VirtualScreenWidth;
             this.Height = SystemParameters.VirtualScreenHeight;
+            CatchCapture.Utilities.DisplayCoordinateHelper.InstallVirtualScreenSpan(this);
             
             // 선택 영역은 주 모니터 중앙에 배치 (오버레이 기준 상대 좌표로 계산)
             var primaryScreen = System.Windows.Forms.Screen.PrimaryScreen?.Bounds 
@@ -633,6 +634,7 @@ namespace CatchCapture.Recording
             {
                 ShapeCanvas.IsHitTestVisible = false;
                 ShapeCanvas.Background = Brushes.Transparent;
+                ShapeCanvas.MouseLeftButtonDown -= ShapeCanvas_MouseLeftButtonDown_Eraser;
             }
             
             // DrawingCanvas 활성화
@@ -672,6 +674,7 @@ namespace CatchCapture.Recording
                 ShapeCanvas.Cursor = Cursors.Pen; // 펜 커서 (지우개 느낌)
                 
                 ShapeCanvas.MouseLeftButtonDown -= ShapeCanvas_MouseLeftButtonDown;
+                ShapeCanvas.MouseLeftButtonDown -= ShapeCanvas_MouseLeftButtonDown_Eraser;
                 ShapeCanvas.MouseLeftButtonDown += ShapeCanvas_MouseLeftButtonDown_Eraser;
             }
         }
@@ -859,7 +862,8 @@ namespace CatchCapture.Recording
                 {
                     encoder.Save(stream);
                     stream.Position = 0;
-                    return new System.Drawing.Bitmap(stream);
+                    using var temp = new System.Drawing.Bitmap(stream);
+                    return new System.Drawing.Bitmap(temp);
                 }
             }
             catch (Exception ex)
@@ -1168,7 +1172,7 @@ namespace CatchCapture.Recording
             if (ShapeCanvas != null && ShapeCanvas.Children.Count > 0)
             {
                 var lastShape = ShapeCanvas.Children[ShapeCanvas.Children.Count - 1];
-                _undoStack.Push(new { Type = "Shape", Data = lastShape });
+                _redoStack.Push(new { Type = "Shape", Data = lastShape });
                 ShapeCanvas.Children.RemoveAt(ShapeCanvas.Children.Count - 1);
                 
                 // 번호 매기기였다면 카운터 감소
@@ -1183,16 +1187,16 @@ namespace CatchCapture.Recording
             if (DrawingCanvas != null && DrawingCanvas.Strokes.Count > 0)
             {
                 var lastStroke = DrawingCanvas.Strokes[DrawingCanvas.Strokes.Count - 1];
-                _undoStack.Push(new { Type = "Stroke", Data = lastStroke });
+                _redoStack.Push(new { Type = "Stroke", Data = lastStroke });
                 DrawingCanvas.Strokes.RemoveAt(DrawingCanvas.Strokes.Count - 1);
             }
         }
 
         public void PerformRedo()
         {
-            if (_undoStack.Count == 0) return;
+            if (_redoStack.Count == 0) return;
 
-            var item = _undoStack.Pop();
+            var item = _redoStack.Pop();
             var itemType = item.GetType().GetProperty("Type")?.GetValue(item)?.ToString();
             var itemData = item.GetType().GetProperty("Data")?.GetValue(item);
 

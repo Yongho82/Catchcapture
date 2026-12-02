@@ -151,6 +151,7 @@ namespace CatchCapture
             Top = SystemParameters.VirtualScreenTop;
             Width = SystemParameters.VirtualScreenWidth;
             Height = SystemParameters.VirtualScreenHeight;
+            Utilities.DisplayCoordinateHelper.InstallVirtualScreenSpan(this);
 
             var canvas = new Canvas();
             highlightRect = new System.Windows.Shapes.Rectangle
@@ -341,11 +342,11 @@ namespace CatchCapture
                 }
                 else if (wParam == (IntPtr)WM_RBUTTONDOWN)
                 {
-                    Dispatcher.Invoke(() =>
+                    Dispatcher.BeginInvoke(new Action(() =>
                     {
                         DialogResult = false;
                         Close();
-                    });
+                    }));
                     return (IntPtr)1;
                 }
             }
@@ -389,8 +390,9 @@ namespace CatchCapture
 
             currentTargetElement = hWnd;
 
-            Dispatcher.Invoke(() =>
+            Dispatcher.BeginInvoke(new Action(() =>
             {
+                if (!IsLoaded) return;
                 var topLeft = PointFromScreen(new System.Windows.Point(rect.Left, rect.Top));
                 var bottomRight = PointFromScreen(new System.Windows.Point(rect.Right, rect.Bottom));
 
@@ -405,7 +407,7 @@ namespace CatchCapture
                     highlightRect.Height = h;
                     highlightRect.Visibility = Visibility.Visible;
                 }
-            });
+            }));
         }
 
         private async Task PerformScrollCapture(IntPtr hWnd, POINT clickPt)
@@ -424,67 +426,59 @@ namespace CatchCapture
                 SetForegroundWindow(hWnd);
                 await Task.Delay(500); // 충분한 대기 시간
 
-                // Win32 핸들로 AutomationElement 생성
-                var element = AutomationElement.FromHandle(hWnd);
-
-                // 스크롤 패턴 찾기 (옵션 - 없어도 진행)
-                ScrollPattern? scrollPattern = null;
-                if (element != null)
-                {
-                    object patternObj;
-                    if (element.TryGetCurrentPattern(ScrollPattern.Pattern, out patternObj))
-                        scrollPattern = (ScrollPattern)patternObj;
-                    else
-                        scrollPattern = FindScrollPatternInChildren(element);
-                }
-
-                // 캡처 영역 결정: 항상 전체 창 (첫 헤더 포함을 위해)
-                RECT captureRect;
-                GetWindowRect(hWnd, out var winRect);
-                captureRect = winRect;
-
-                // 헤더 높이 계산 (스티칭 시 Sticky Header 제거용)
+                // UIA 탐색은 백그라운드 스레드에서 수행 (Electron/브라우저 UI 프리징 방지)
                 int headerHeight = 0;
-                if (scrollPattern != null && element != null)
+                RECT winRect;
+                GetWindowRect(hWnd, out winRect);
+
+                int winH = winRect.Bottom - winRect.Top;
+                headerHeight = await Task.Run(() =>
                 {
+                    int hh = 0;
                     try
                     {
-                        var scrollableElement = element;
-                        if (!element.TryGetCurrentPattern(ScrollPattern.Pattern, out _))
+                        var element = AutomationElement.FromHandle(hWnd);
+                        if (element != null)
                         {
-                            var condition = new PropertyCondition(AutomationElement.IsScrollPatternAvailableProperty, true);
-                            var child = element.FindFirst(TreeScope.Descendants, condition);
-                            if (child != null) scrollableElement = child;
-                        }
+                            var scrollableElement = element;
+                            if (!element.TryGetCurrentPattern(ScrollPattern.Pattern, out _))
+                            {
+                                var condition = new PropertyCondition(AutomationElement.IsScrollPatternAvailableProperty, true);
+                                var child = element.FindFirst(TreeScope.Descendants, condition);
+                                if (child != null) scrollableElement = child;
+                            }
 
-                        if (scrollableElement != null)
-                        {
-                            var elemRect = scrollableElement.Current.BoundingRectangle;
-
-                            // 헤더 높이 = 스크롤 영역 시작점 - 창 시작점
-                            headerHeight = (int)(elemRect.Top - winRect.Top);
-                            if (headerHeight < 0) headerHeight = 0;
-
-                            // 너무 크면(창의 50% 이상) 오류일 수 있으므로 제한
-                            if (headerHeight > (winRect.Bottom - winRect.Top) / 2) headerHeight = 0;
+                            if (scrollableElement != null)
+                            {
+                                var elemRect = scrollableElement.Current.BoundingRectangle;
+                                hh = (int)(elemRect.Top - winRect.Top);
+                                if (hh < 0 || hh > winH / 2) hh = 0;
+                            }
                         }
                     }
                     catch { }
-                }
+                    return hh;
+                });
 
+                RECT captureRect = winRect;
                 int width = captureRect.Right - captureRect.Left;
                 int height = captureRect.Bottom - captureRect.Top;
 
-                // 스크롤바 영역 제외 (우측 25px)
+                // 스크롤바 영역 제외 (우측 15px)
                 if (width > 50) width -= 15;
 
-                // 윈도우 경계 보정 (좌측, 하단 테두리 살짝 제외)
+                // 윈도우 경계 보정
                 if (width > 20)
                 {
                     captureRect.Left += 8;
                     width -= 8;
                 }
-                //if (height > 20) height -= 8;
+
+                if (width <= 0 || height <= 0)
+                {
+                    Log("캡처 영역 크기가 유효하지 않아 종료합니다.");
+                    return;
+                }
 
                 // 1. 첫 화면 캡처 전 안정화
                 await Task.Delay(300);
@@ -532,13 +526,20 @@ namespace CatchCapture
 
                 Log($"스크롤 캡처 총 {screenshots.Count}개 스크린샷 캡처됨");
                 // 하단 여백 계산 (스티칭 정확도 향상)
-                int bottomMargin = 50; // 하단 5px 여백 고려
+                int bottomMargin = 50;
                 CapturedImage = MergeScreenshots(screenshots, headerHeight, bottomMargin);
-                foreach (var s in screenshots) s.Dispose();
             }
             catch (Exception ex)
             {
                 CatchCapture.CustomMessageBox.Show($"캡처 오류: {ex.Message}");
+            }
+            finally
+            {
+                foreach (var s in screenshots)
+                {
+                    try { s?.Dispose(); } catch { }
+                }
+                screenshots.Clear();
             }
         }
 
@@ -582,10 +583,10 @@ namespace CatchCapture
                 int differentPixels = 0;
                 int totalChecked = 0;
 
-                // 100 픽셀 간격으로 빠르게 스캔 (성능 최적화)
-                for (int y = 0; y < bmp1.Height; y += 100)
+                // 25 픽셀 간격으로 스캔 (작은 텍스트 변화 누락 방지)
+                for (int y = 0; y < bmp1.Height; y += 25)
                 {
-                    for (int x = 0; x < bmp1.Width; x += 100)
+                    for (int x = 0; x < bmp1.Width; x += 25)
                     {
                         var c1 = bmp1.GetPixel(x, y);
                         var c2 = bmp2.GetPixel(x, y);
@@ -616,18 +617,22 @@ namespace CatchCapture
             if (screenshots.Count == 0) return null!;
             if (screenshots.Count == 1) return ConvertBitmapToBitmapSource(screenshots[0]);
 
-            // 첫 번째 이미지부터 시작
-            Bitmap finalImage = screenshots[0];
-
-            for (int i = 1; i < screenshots.Count; i++)
+            // 소유권 분리: screenshots[0]는 finally에서 일괄 Dispose되므로 첫 조합 시 clone/copy로 분리
+            Bitmap finalImage = new Bitmap(screenshots[0]);
+            try
             {
-                // 다음 이미지와 합치기
-                finalImage = StitchImages(finalImage, screenshots[i], headerHeight, bottomMargin);
-            }
+                for (int i = 1; i < screenshots.Count; i++)
+                {
+                    // StitchImages 내부 CreateStitchedImage가 이전 finalImage를 Dispose하고 새 Bitmap을 반환
+                    finalImage = StitchImages(finalImage, screenshots[i], headerHeight, bottomMargin);
+                }
 
-            var result = ConvertBitmapToBitmapSource(finalImage);
-            finalImage.Dispose();
-            return result;
+                return ConvertBitmapToBitmapSource(finalImage);
+            }
+            finally
+            {
+                try { finalImage.Dispose(); } catch { }
+            }
         }
 
         private Bitmap StitchImages(Bitmap top, Bitmap bottom, int headerHeight, int bottomMargin = 0)

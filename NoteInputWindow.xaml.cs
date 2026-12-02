@@ -90,7 +90,7 @@ namespace CatchCapture
             Editor.OcrRequested += OnEditorOcrRequested;
             LoadWindowState();
             UpdateUIText();
-            CatchCapture.Resources.LocalizationManager.LanguageChanged += (s, e) => UpdateUIText();
+            CatchCapture.Resources.LocalizationManager.LanguageChanged += OnLanguageChanged;
 
             InitializeDrafts();
         }
@@ -103,13 +103,14 @@ namespace CatchCapture
             _editingNoteId = noteId;
             
             LoadCategories();
-            LoadCategories();
             // UpdateUIForMode call removed, handled in UpdateUIText
             
             this.Loaded += (s, e) => LoadNoteData(noteId);
             this.MouseDown += (s, e) => { 
-                if (e.LeftButton == MouseButtonState.Pressed && e.ClickCount == 1) DragMove(); 
-                else if (e.LeftButton == MouseButtonState.Pressed && e.ClickCount == 2) ToggleMaximize();
+                try {
+                    if (e.LeftButton == MouseButtonState.Pressed && e.ClickCount == 1) DragMove(); 
+                    else if (e.LeftButton == MouseButtonState.Pressed && e.ClickCount == 2) ToggleMaximize();
+                } catch { }
             };
             
             // Subscribe to capture request from editor
@@ -117,13 +118,19 @@ namespace CatchCapture
             Editor.OcrRequested += OnEditorOcrRequested;
             LoadWindowState();
             UpdateUIText();
-            CatchCapture.Resources.LocalizationManager.LanguageChanged += (s, e) => UpdateUIText();
+            CatchCapture.Resources.LocalizationManager.LanguageChanged += OnLanguageChanged;
 
             InitializeDrafts();
         }
 
+        private void OnLanguageChanged(object? sender, EventArgs e)
+        {
+            Dispatcher.BeginInvoke(new Action(UpdateUIText));
+        }
+
         protected override void OnClosed(EventArgs e)
         {
+            CatchCapture.Resources.LocalizationManager.LanguageChanged -= OnLanguageChanged;
             try { _autoSaveTimer?.Stop(); } catch { }
             base.OnClosed(e);
             SaveWindowState();
@@ -140,6 +147,8 @@ namespace CatchCapture
                     this.Width = settings.NoteInputWidth;
                 if (settings.NoteInputHeight > 0)
                     this.Height = settings.NoteInputHeight;
+
+                DisplayCoordinateHelper.FitWindowToMonitorWorkArea(this, 0.94, 0.94);
                 
                 // Restore window position
                 /* [Fix] Disabled to always center on primary screen
@@ -845,13 +854,15 @@ namespace CatchCapture
 
         private void UpdateDraftCountUI()
         {
+            if (Dispatcher.HasShutdownStarted) return;
+
             if (CheckAccess())
             {
                 TxtDraftCount.Text = DraftManager.GetDraftCount().ToString();
             }
             else
             {
-                Dispatcher.Invoke(UpdateDraftCountUI);
+                Dispatcher.BeginInvoke(UpdateDraftCountUI);
             }
         }
 
@@ -859,10 +870,11 @@ namespace CatchCapture
         {
             try
             {
-                // UI 스레드에서 데이터 안전하게 긁어오기
-                Dispatcher.Invoke(() =>
+                if (Dispatcher.HasShutdownStarted) return;
+
+                void CollectAndSave()
                 {
-                    if (!HasMeaningfulContent()) return;
+                    if (!IsLoaded || !HasMeaningfulContent()) return;
 
                     var data = new DraftData
                     {
@@ -873,11 +885,22 @@ namespace CatchCapture
                         ContentXaml = Editor.GetXaml()
                     };
 
-                    Task.Run(() => {
+                    Task.Run(() =>
+                    {
                         DraftManager.SaveDraft(data);
                         UpdateDraftCountUI();
                     });
-                });
+                }
+
+                // UI 스레드에서 데이터 안전하게 긁어오기
+                if (CheckAccess())
+                {
+                    CollectAndSave();
+                }
+                else
+                {
+                    Dispatcher.BeginInvoke((Action)CollectAndSave);
+                }
             }
             catch { }
         }
