@@ -50,12 +50,6 @@ public partial class MainWindow : Window
     }
     private CaptureViewMode currentViewMode = CaptureViewMode.List;
 
-
-    // ★ 메모리 최적화: 스크린샷 캐시를 WeakReference로 변경 (메모리 압박 시 자동 해제)
-    private WeakReference<BitmapSource>? cachedScreenshotRef = null;
-    private DateTime lastScreenshotTime = DateTime.MinValue;
-    private readonly TimeSpan screenshotCacheTimeout = TimeSpan.FromSeconds(3); // 3초로 늘림
-
     private System.Windows.Threading.DispatcherTimer? tipTimer;
     private List<string> tips = new List<string>();
     private int currentTipIndex = 0;
@@ -181,8 +175,6 @@ public partial class MainWindow : Window
         this.StateChanged += MainWindow_StateChanged;
         this.Activated += MainWindow_Activated;
 
-        // 백그라운드 스크린샷 캐시 시스템 초기화
-        InitializeScreenshotCache();
         UpdateOpenEditorToggleUI();
 
         try
@@ -1709,8 +1701,10 @@ public partial class MainWindow : Window
 
     private async void AreaCaptureButton_MouseEnter(object sender, MouseEventArgs e)
     {
-        // 이미 로딩 중이거나, 최근 1초 이내에 프리로딩한 게 있으면 스킵
-        // ★ 속도 최적화: 캐시 유효 시간 3초로 연장
+        // ★ 오버레이(빠른 캡처) 모드에서는 시작 시 화면을 캡처하지 않으므로 불필요한 프리로딩 스킵
+        if (settings.UseOverlayCaptureMode) return;
+
+        // 이미 로딩 중이거나, 최근 3초 이내에 프리로딩한 게 있으면 스킵
         if ((DateTime.Now - preloadedTime).TotalSeconds < 3.0) return;
         if (System.Threading.Interlocked.CompareExchange(ref _isPreloadingFlag, 1, 0) != 0) return;
 
@@ -1923,28 +1917,6 @@ public partial class MainWindow : Window
         }
     }
 
-
-    private BitmapSource GetCachedOrFreshScreenshot()
-    {
-        var now = DateTime.Now;
-
-        // ★ 메모리 최적화: WeakReference에서 캐시된 스크린샷 가져오기
-        BitmapSource? cachedScreenshot = null;
-        cachedScreenshotRef?.TryGetTarget(out cachedScreenshot);
-
-        // 캐시가 유효한지 확인 (3초 이내)
-        if (cachedScreenshot != null && (now - lastScreenshotTime) < screenshotCacheTimeout)
-        {
-            return cachedScreenshot;
-        }
-
-        // 새로운 스크린샷 캡처 및 캐시 업데이트
-        var newScreenshot = ScreenCaptureUtility.CaptureScreen();
-        cachedScreenshotRef = new WeakReference<BitmapSource>(newScreenshot);
-        lastScreenshotTime = now;
-
-        return newScreenshot;
-    }
 
     /// <summary>
     /// Special capture mode for NoteInputWindow - bypasses instant edit mode
@@ -2203,14 +2175,12 @@ public partial class MainWindow : Window
                 string finalApp = snippingWindow.SourceApp ?? "Unknown";
                 string finalTitle = snippingWindow.SourceTitle ?? "Unknown";
 
-                // 만약 초기 메타데이터가 불확실하거나(Unknown), 시스템 창(Taskbar 등)인 경우
-                // 또는 사용자가 드래그한 영역이 초기 활성 창과 다를 가능성이 높으므로 좌표 기반으로 재확인
-                if (finalApp == "Unknown" || finalTitle == "Unknown" || 
-                    finalTitle == "Program Manager" || finalTitle == "Taskbar" ||
-                    !string.IsNullOrEmpty(finalApp)) // 항상 좌표 기반을 우선 확인해볼 가치가 있음 (드래그 캡처 특성상)
+                // 만약 초기 메타데이터가 불확실하거나(Unknown), 시스템 창(Taskbar 등)인 경우에만 좌표 기반 재확인
+                if (finalApp == "Unknown" || finalTitle == "Unknown" ||
+                    finalTitle == "Program Manager" || finalTitle == "Taskbar")
                 {
-                    // 좌표 기반 메타데이터 추출 시도
-                    var pointMetadata = ScreenCaptureUtility.GetWindowAtPoint(centerX, centerY);
+                    // UI 스레드 블로킹 방지를 위해 백그라운드에서 좌표 기반 메타데이터 추출
+                    var pointMetadata = await Task.Run(() => ScreenCaptureUtility.GetWindowAtPoint(centerX, centerY));
                     if (pointMetadata.AppName != "Unknown" && pointMetadata.Title != "Unknown")
                     {
                         finalApp = pointMetadata.AppName;
@@ -4960,54 +4930,6 @@ public partial class MainWindow : Window
         return IntPtr.Zero;
     }
 
-    // 변경된 로직: 무조건적인 타이머 대신, 사용자가 윈도우 위에서 활동할 때만 프리로딩 수행
-    private void InitializeScreenshotCache()
-    {
-        // 윈도우(또는 메인 컨테이너)에 마우스가 들어오거나 움직일 때 프리로딩 트리거
-        this.MouseMove += (s, e) => CheckAndPreloadScreenshot();
-        this.MouseEnter += (s, e) => CheckAndPreloadScreenshot();
-    }
-
-    private void CheckAndPreloadScreenshot()
-    {
-        var now = DateTime.Now;
-
-        // ★ 성능 최적화: 프리로딩 간격 대폭 확대 (1초 -> 10초) 및 비활성 상태 시 스킵
-        if ((now - lastScreenshotTime).TotalSeconds < 10) return;
-        if (!this.IsActive) return;
-
-        // 이미 진행 중인 백그라운드 작업이 있다면 스킵
-        if (System.Threading.Interlocked.CompareExchange(ref _isPreloadingFlag, 1, 0) != 0) return;
-
-        // 백그라운드 스레드에서 캡처 수행
-        System.Threading.Tasks.Task.Run(() =>
-        {
-            try
-            {
-                // 전체 화면 캡처
-                var newScreenshot = ScreenCaptureUtility.CaptureScreen();
-                newScreenshot.Freeze(); // 다른 스레드에서 접근 가능하도록 Freeze
-
-                // UI 스레드에서 캐시 업데이트
-                if (!Dispatcher.HasShutdownStarted)
-                {
-                    Dispatcher.BeginInvoke(new Action(() =>
-                    {
-                        cachedScreenshotRef = new WeakReference<BitmapSource>(newScreenshot);
-                        lastScreenshotTime = DateTime.Now;
-                    }), System.Windows.Threading.DispatcherPriority.Background);
-                }
-            }
-            catch
-            {
-            }
-            finally
-            {
-                System.Threading.Interlocked.Exchange(ref _isPreloadingFlag, 0);
-            }
-        });
-    }
-
     #endregion
 
     #region 간편 모드
@@ -5480,7 +5402,6 @@ public partial class MainWindow : Window
     {
         _lastCaptureActivityTime = DateTime.MinValue;
         preloadedScreenshotRef = null;
-        cachedScreenshotRef = null;
     }
 
     protected override void OnClosed(EventArgs e)

@@ -37,6 +37,8 @@ namespace CatchCapture.Utilities
         private Point _lastUpdatePoint;
         private const double MinMoveDelta = 0.5; // 더 민감한 반응
         private string? _lastSizeText;
+        private double _cachedContainerWidth = 90;
+        private double _cachedContainerHeight = 30;
         private double _cornerRadius = 0;
         private bool _isRectangleSuppressed = false; // [추가] 선택 가이드 라인 강제 숨김 여부
 
@@ -517,20 +519,18 @@ namespace CatchCapture.Utilities
 
                         string text = $"{(int)Math.Max(0, rect.Width)} x {(int)Math.Max(0, rect.Height)}";
                         
-                        // 텍스트 업데이트 및 크기 측정
+                        // 텍스트가 바뀐 프레임에만 텍스트 및 Measure() 갱신
                         if (text != _lastSizeText)
                         {
                             _sizeTextBlock.Text = text;
                             _lastSizeText = text;
+                            _sizeInfoContainer.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                            _cachedContainerWidth = _sizeInfoContainer.DesiredSize.Width > 0 ? _sizeInfoContainer.DesiredSize.Width : 90;
+                            _cachedContainerHeight = _sizeInfoContainer.DesiredSize.Height > 0 ? _sizeInfoContainer.DesiredSize.Height : 30;
                         }
                         
-                        // 레이아웃 강제 업데이트를 위해 Measure 호출 (정확한 위치 계산 위함)
-                        _sizeInfoContainer.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-                        
-                        double containerWidth = _sizeInfoContainer.DesiredSize.Width;
-                        double containerHeight = _sizeInfoContainer.DesiredSize.Height;
-                        if (containerWidth <= 0) containerWidth = 90;
-                        if (containerHeight <= 0) containerHeight = 30;
+                        double containerWidth = _cachedContainerWidth;
+                        double containerHeight = _cachedContainerHeight;
 
                         // 위치: 우측 세로 면 하단 (Right side, Bottom aligned)
                         // 사각형의 오른쪽 변에 붙이고(약간 띄움), 

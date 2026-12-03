@@ -151,7 +151,7 @@
         <Style x:Key="EmptyStateButtonStyle" TargetType="Button">
             <Setter Property="Background" Value="{DynamicResource ThemeSidebarButtonBackground}"/>
             <Setter Property="Foreground" Value="{DynamicResource ThemeForeground}"/>
-            <Setter Property="Height" Value="50"/>
+            <Setter Property="Height" Value="44"/>
             <Setter Property="MinWidth" Value="150"/>
             <Setter Property="Padding" Value="15,0"/>
             <Setter Property="Margin" Value="10,0"/>
@@ -323,10 +323,10 @@
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
 
-                    <!-- 왼쪽 버튼 영역 (전체 높이, 작은 화면에서는 스크롤 가능) -->
+                    <!-- 왼쪽 버튼 영역 (전체 높이, 스크롤바 없이 자동 비율 맞춤) -->
                     <Border Grid.Column="0" Grid.RowSpan="2" Background="{DynamicResource ThemePanelBackground}" BorderThickness="0,0,1,0" BorderBrush="{DynamicResource ThemeBorder}" SnapsToDevicePixels="True">
-                        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" FocusVisualStyle="{x:Null}">
-                        <StackPanel x:Name="CaptureButtonsPanel" Margin="0,12,0,12">
+                        <Viewbox Stretch="Uniform" StretchDirection="DownOnly" VerticalAlignment="Top" HorizontalAlignment="Center">
+                        <StackPanel x:Name="CaptureButtonsPanel" Width="159" Margin="0,12,0,2">
                             <Button x:Name="AreaCaptureButton" Style="{StaticResource SidebarButtonStyle}" Click="AreaCaptureButton_Click">
                                 <StackPanel Orientation="Horizontal">
                                     <Image Source="/icons/area_capture.png" Width="16" Height="16" Margin="0,0,5,0" 
@@ -760,7 +760,7 @@
                             </Grid>
 
                             <!-- 간편/트레이 모드 버튼 (초소형/심플) -->
-                            <UniformGrid Columns="2" Margin="3,0,7,20">
+                            <UniformGrid Columns="2" Margin="3,0,7,4">
                                 <Button x:Name="SimpleModeButton" Click="SimpleModeButton_Click" Height="22" Margin="5,0,7,0" 
                                         Background="Transparent" BorderThickness="0" Cursor="Hand" ToolTip="간편 모드" FocusVisualStyle="{x:Null}">
                                     <Button.Template>
@@ -808,7 +808,7 @@
                                 </Button>
                             </UniformGrid>
                         </StackPanel> <!-- 큰 StackPanel이 여기서 닫혀야 함 -->
-                        </ScrollViewer>
+                        </Viewbox>
                     </Border>
 
                     <!-- 오른쪽 캡처 표시 영역 -->
@@ -856,21 +856,22 @@
                                        Grid.Row="1" 
                                        VerticalAlignment="Center" 
                                        HorizontalAlignment="Center"
+                                       Margin="0,-10,0,0"
                                        Visibility="Visible"
                                        Background="Transparent">
                                 <Image x:Name="EmptyStateLogo"
-                                       Width="140" Height="140"
+                                       Width="126" Height="126"
                                        Source="/icons/icon_main.png"
                                        HorizontalAlignment="Center" 
                                        VerticalAlignment="Center"
                                        Opacity="0.7"
                                        RenderOptions.BitmapScalingMode="HighQuality"/>
                                 
-                                <StackPanel x:Name="EmptyStateActionPanel" Orientation="Vertical" HorizontalAlignment="Center" Margin="0,20,0,0">
+                                <StackPanel x:Name="EmptyStateActionPanel" Orientation="Vertical" HorizontalAlignment="Center" Margin="0,12,0,0">
                                     <!-- 내 노트 버튼 -->
                                     <Button x:Name="BigOpenNoteButton" Click="OpenMyNoteButton_Click" 
                                             Style="{StaticResource EmptyStateButtonStyle}"
-                                            Margin="0,5"
+                                            Margin="0,4"
                                             ToolTip="내 노트 열기">
                                         <StackPanel Orientation="Horizontal">
                                             <Image Source="/icons/my_note.png" Width="20" Height="20" Margin="0,0,10,0" RenderOptions.BitmapScalingMode="HighQuality"/>
@@ -881,7 +882,7 @@
                                     <!-- 히스토리 버튼 -->
                                     <Button x:Name="BigHistoryButton" Click="BtnHistory_Click" 
                                             Style="{StaticResource EmptyStateButtonStyle}"
-                                            Margin="0,5"
+                                            Margin="0,4"
                                             ToolTip="히스토리 열기">
                                         <StackPanel Orientation="Horizontal">
                                             <Image Source="/icons/histroy_note.png" Width="22" Height="22" Margin="0,0,8,0" RenderOptions.BitmapScalingMode="HighQuality"/>
@@ -892,7 +893,7 @@
                                     <!-- 캐치노트 버튼 -->
                                     <Button x:Name="BigCatchNoteButton" Click="BtnCatchNoteStore_Click" 
                                             Style="{StaticResource EmptyStateButtonStyle}"
-                                            Margin="0,5"
+                                            Margin="0,4"
                                             ToolTip="캐치노트 (Microsoft Store)">
                                         <StackPanel Orientation="Horizontal">
                                             <Image Source="/icons/catch_note.png" Width="22" Height="22" Margin="0,0,8,0" RenderOptions.BitmapScalingMode="HighQuality"/>

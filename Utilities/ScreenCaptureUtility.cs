@@ -814,64 +814,105 @@ namespace CatchCapture.Utilities
             }
         }
         
-        // 두 이미지를 비교하는 메서드
+        // 두 이미지를 비교하는 메서드 (LockBits 직접 메모리 비교)
         private static bool AreImagesEqual(Bitmap img1, Bitmap img2)
         {
             if (img1.Width != img2.Width || img1.Height != img2.Height)
                 return false;
-                
-            int matchThreshold = 98; // 일치 기준 백분율 (%) - 더 엄격하게 변경
-            int differentPixels = 0;
-            int totalPixels = img1.Width * img1.Height;
+
+            int width = img1.Width;
+            int height = img1.Height;
+            int matchThreshold = 98; // 일치 기준 백분율 (%)
+            int totalPixels = width * height;
             int maxDifferentPixels = totalPixels * (100 - matchThreshold) / 100;
-            
-            // 샘플링 - 모든 픽셀을 비교하지 않고 일부만 비교 (속도 향상)
-            int samplingRate = 5; // 5픽셀마다 한 번씩 체크
-            
-            for (int y = 0; y < img1.Height; y += samplingRate)
+            int samplingRate = 5;
+            int sampleBudget = maxDifferentPixels / (samplingRate * samplingRate);
+
+            var rect = new System.Drawing.Rectangle(0, 0, width, height);
+            BitmapData data1 = img1.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            BitmapData data2 = img2.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
             {
-                for (int x = 0; x < img1.Width; x += samplingRate)
+                byte[] buf1 = new byte[data1.Stride * height];
+                byte[] buf2 = new byte[data2.Stride * height];
+                Marshal.Copy(data1.Scan0, buf1, 0, buf1.Length);
+                Marshal.Copy(data2.Scan0, buf2, 0, buf2.Length);
+
+                int differentPixels = 0;
+                for (int y = 0; y < height; y += samplingRate)
                 {
-                    if (differentPixels > maxDifferentPixels)
-                        return false;
-                        
-                    Color pixel1 = img1.GetPixel(x, y);
-                    Color pixel2 = img2.GetPixel(x, y);
-                    
-                    if (!AreColorsEqual(pixel1, pixel2))
-                        differentPixels++;
+                    int row1 = y * data1.Stride;
+                    int row2 = y * data2.Stride;
+                    for (int x = 0; x < width; x += samplingRate)
+                    {
+                        int o1 = row1 + x * 4;
+                        int o2 = row2 + x * 4;
+                        if (Math.Abs(buf1[o1] - buf2[o2]) > 10 ||
+                            Math.Abs(buf1[o1 + 1] - buf2[o2 + 1]) > 10 ||
+                            Math.Abs(buf1[o1 + 2] - buf2[o2 + 2]) > 10)
+                        {
+                            differentPixels++;
+                            if (differentPixels > sampleBudget) return false;
+                        }
+                    }
                 }
+                return true;
             }
-            
-            // 실제 다른 픽셀 비율 계산 (샘플링 비율 고려)
-            int estimatedDifferentPixels = differentPixels * samplingRate * samplingRate;
-            return estimatedDifferentPixels <= maxDifferentPixels;
-        }
-        
-        // 두 색상을 비교하는 메서드
-        private static bool AreColorsEqual(Color c1, Color c2)
-        {
-            int threshold = 10; // 색상 차이 임계값
-            return Math.Abs(c1.R - c2.R) <= threshold &&
-                   Math.Abs(c1.G - c2.G) <= threshold &&
-                   Math.Abs(c1.B - c2.B) <= threshold;
+            finally
+            {
+                img1.UnlockBits(data1);
+                img2.UnlockBits(data2);
+            }
         }
 
         public static BitmapSource ConvertBitmapToBitmapSource(Bitmap bitmap)
         {
-            using (MemoryStream memory = new MemoryStream())
+            int width = bitmap.Width;
+            int height = bitmap.Height;
+            PixelFormat lockFormat;
+            System.Windows.Media.PixelFormat wpfFormat;
+
+            if (bitmap.PixelFormat == PixelFormat.Format32bppRgb)
             {
-                bitmap.Save(memory, ImageFormat.Png);
-                memory.Position = 0;
+                lockFormat = PixelFormat.Format32bppRgb;
+                wpfFormat = System.Windows.Media.PixelFormats.Bgr32;
+            }
+            else if (bitmap.PixelFormat == PixelFormat.Format32bppPArgb)
+            {
+                lockFormat = PixelFormat.Format32bppPArgb;
+                wpfFormat = System.Windows.Media.PixelFormats.Pbgra32;
+            }
+            else if (bitmap.PixelFormat == PixelFormat.Format24bppRgb)
+            {
+                lockFormat = PixelFormat.Format24bppRgb;
+                wpfFormat = System.Windows.Media.PixelFormats.Bgr24;
+            }
+            else
+            {
+                lockFormat = PixelFormat.Format32bppArgb;
+                wpfFormat = System.Windows.Media.PixelFormats.Bgra32;
+            }
 
-                BitmapImage bitmapImage = new BitmapImage();
-                bitmapImage.BeginInit();
-                bitmapImage.StreamSource = memory;
-                bitmapImage.CacheOption = BitmapCacheOption.OnLoad;
-                bitmapImage.EndInit();
-                bitmapImage.Freeze(); // UI 스레드가 아닌 다른 스레드에서 사용할 수 있도록 Freeze
-
-                return bitmapImage;
+            var rect = new System.Drawing.Rectangle(0, 0, width, height);
+            BitmapData bitmapData = bitmap.LockBits(rect, ImageLockMode.ReadOnly, lockFormat);
+            try
+            {
+                var bitmapSource = BitmapSource.Create(
+                    width,
+                    height,
+                    96,
+                    96,
+                    wpfFormat,
+                    null,
+                    bitmapData.Scan0,
+                    bitmapData.Stride * height,
+                    bitmapData.Stride);
+                bitmapSource.Freeze();
+                return bitmapSource;
+            }
+            finally
+            {
+                bitmap.UnlockBits(bitmapData);
             }
         }
 
@@ -1125,20 +1166,33 @@ namespace CatchCapture.Utilities
                     // 엑셀 등 오피스 프로그램은 일반 비트맵 복사 시 투명 영역을 검은색으로 처리함
                     
                     DataObject data = new DataObject();
-                    
+
                     // 1. 기본 비트맵 (호환성)
                     data.SetImage(bitmapSource);
-                    
-                    // 2. PNG 포맷 (투명도 지원, Excel 등에서 필요)
-                    using (MemoryStream ms = new MemoryStream())
+
+                    // 2. 투명 알파 채널이 있는 이미지일 때만 PNG 포맷 추가 (불투명 캡처는 PNG 인코딩 비용 절감)
+                    bool hasAlpha = bitmapSource.Format == System.Windows.Media.PixelFormats.Bgra32 ||
+                                    bitmapSource.Format == System.Windows.Media.PixelFormats.Pbgra32 ||
+                                    bitmapSource.Format == System.Windows.Media.PixelFormats.Rgba64 ||
+                                    bitmapSource.Format == System.Windows.Media.PixelFormats.Prgba64 ||
+                                    bitmapSource.Format == System.Windows.Media.PixelFormats.Rgba128Float;
+
+                    if (hasAlpha)
                     {
-                        PngBitmapEncoder encoder = new PngBitmapEncoder();
-                        encoder.Frames.Add(BitmapFrame.Create(bitmapSource));
-                        encoder.Save(ms);
-                        ms.Position = 0;
-                        data.SetData("PNG", ms, false);
-                        
-                        // copy=true로 설정하여 앱 종료 후에도 클립보드 유지
+                        using (MemoryStream ms = new MemoryStream())
+                        {
+                            PngBitmapEncoder encoder = new PngBitmapEncoder();
+                            encoder.Frames.Add(BitmapFrame.Create(bitmapSource));
+                            encoder.Save(ms);
+                            ms.Position = 0;
+                            data.SetData("PNG", ms, false);
+
+                            // copy=true로 설정하여 앱 종료 후에도 클립보드 유지
+                            System.Windows.Clipboard.SetDataObject(data, true);
+                        }
+                    }
+                    else
+                    {
                         System.Windows.Clipboard.SetDataObject(data, true);
                     }
                     
@@ -1208,82 +1262,80 @@ namespace CatchCapture.Utilities
             return AreImagesAlmostIdentical(img1, img2, 99);
         }
         
-        // 두 이미지가 지정된 임계값으로 동일한지 비교
+        // 두 이미지가 지정된 임계값으로 동일한지 비교 (LockBits 최적화)
         private static bool AreImagesAlmostIdentical(Bitmap img1, Bitmap img2, int threshold)
         {
             if (img1.Width != img2.Width || img1.Height != img2.Height)
                 return false;
-                
+
+            int width = img1.Width;
+            int height = img1.Height;
+            if (width <= 0 || height <= 0)
+                return true;
+
             int matchThreshold = threshold; // 일치 기준 백분율 (%)
             int differentPixels = 0;
-            int totalPixels = img1.Width * img1.Height;
+            int totalPixels = width * height;
             int maxDifferentPixels = totalPixels * (100 - matchThreshold) / 100;
-            
-            // 작은 스크롤일 경우 더 민감하게 검사
-            // 이미지 하단 부분에서 작은 차이도 감지할 수 있도록
+
             int samplingRate = 5; // 기본 샘플링 비율 (1/5 픽셀 체크)
-            
-            // 하단 25% 영역 집중 검사 (스크롤 시 주로 변경되는 영역)
-            int bottomRegionStart = (int)(img1.Height * 0.75);
-            
-            for (int y = bottomRegionStart; y < img1.Height; y += samplingRate / 2)
+            int bottomRegionStart = (int)(height * 0.75);
+
+            BitmapData d1 = img1.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            BitmapData d2 = img2.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
             {
-                for (int x = 0; x < img1.Width; x += samplingRate)
+                byte[] b1 = new byte[d1.Stride * height];
+                byte[] b2 = new byte[d2.Stride * height];
+                Marshal.Copy(d1.Scan0, b1, 0, b1.Length);
+                Marshal.Copy(d2.Scan0, b2, 0, b2.Length);
+
+                int bottomStepY = Math.Max(1, samplingRate / 2);
+                // 하단 25% 영역 집중 검사 (스크롤 시 주로 변경되는 영역)
+                for (int y = bottomRegionStart; y < height; y += bottomStepY)
                 {
-                    if (y >= 0 && y < img1.Height && x >= 0 && x < img1.Width)
+                    int row1 = y * d1.Stride;
+                    int row2 = y * d2.Stride;
+                    for (int x = 0; x < width; x += samplingRate)
                     {
-                        try
+                        int o1 = row1 + x * 4;
+                        int o2 = row2 + x * 4;
+                        if (Math.Abs(b1[o1] - b2[o2]) > 2 ||
+                            Math.Abs(b1[o1 + 1] - b2[o2 + 1]) > 2 ||
+                            Math.Abs(b1[o1 + 2] - b2[o2 + 2]) > 2)
                         {
-                            Color pixel1 = img1.GetPixel(x, y);
-                            Color pixel2 = img2.GetPixel(x, y);
-                            
-                            // 색상 차이 확인 (더 엄격하게)
-                            if (Math.Abs(pixel1.R - pixel2.R) > 2 ||
-                                Math.Abs(pixel1.G - pixel2.G) > 2 ||
-                                Math.Abs(pixel1.B - pixel2.B) > 2)
-                            {
-                                differentPixels += 3; // 하단 영역 차이에 더 가중치
-                            }
+                            differentPixels += 3; // 하단 영역 차이에 더 가중치
                         }
-                        catch
+                    }
+                }
+
+                // 이미지 상단 부분도 샘플링 검사
+                int topStep = samplingRate * 2;
+                for (int y = 0; y < bottomRegionStart; y += topStep)
+                {
+                    int row1 = y * d1.Stride;
+                    int row2 = y * d2.Stride;
+                    for (int x = 0; x < width; x += topStep)
+                    {
+                        int o1 = row1 + x * 4;
+                        int o2 = row2 + x * 4;
+                        if (Math.Abs(b1[o1] - b2[o2]) > 3 ||
+                            Math.Abs(b1[o1 + 1] - b2[o2 + 1]) > 3 ||
+                            Math.Abs(b1[o1 + 2] - b2[o2 + 2]) > 3)
                         {
                             differentPixels++;
                         }
                     }
                 }
             }
-            
-            // 이미지 상단 부분도 샘플링 검사
-            for (int y = 0; y < bottomRegionStart; y += samplingRate * 2)
+            finally
             {
-                for (int x = 0; x < img1.Width; x += samplingRate * 2)
-                {
-                    if (y >= 0 && y < img1.Height && x >= 0 && x < img1.Width)
-                    {
-                        try
-                        {
-                            Color pixel1 = img1.GetPixel(x, y);
-                            Color pixel2 = img2.GetPixel(x, y);
-                            
-                            if (Math.Abs(pixel1.R - pixel2.R) > 3 ||
-                                Math.Abs(pixel1.G - pixel2.G) > 3 ||
-                                Math.Abs(pixel1.B - pixel2.B) > 3)
-                            {
-                                differentPixels++;
-                            }
-                        }
-                        catch
-                        {
-                            differentPixels++;
-                        }
-                    }
-                }
+                img1.UnlockBits(d1);
+                img2.UnlockBits(d2);
             }
-            
+
             // 실제 다른 픽셀 비율 계산 (샘플링 비율 고려)
             int estimatedDifferentPixels = differentPixels * 5; // 대략적인 추정치
-            
-            
             return estimatedDifferentPixels <= maxDifferentPixels;
         }
 
@@ -1345,71 +1397,95 @@ namespace CatchCapture.Utilities
             }
         }
 
-        // 두 이미지를 비교하여 스크롤 가능한 영역 감지
+        // 두 이미지를 비교하여 스크롤 가능한 영역 감지 (LockBits 최적화)
         private static Rectangle DetectScrollableRegion(Bitmap before, Bitmap after)
         {
             int width = Math.Min(before.Width, after.Width);
             int height = Math.Min(before.Height, after.Height);
-            
+
+            if (width <= 0 || height <= 0)
+                return new Rectangle(0, 0, Math.Max(1, width), Math.Max(1, height));
+
             // 결과 저장 변수
             int topBorder = 0;
             int bottomBorder = height;
             int leftBorder = 0;
             int rightBorder = width;
-            
-            // 상단 경계선 찾기 (위에서 아래로)
-            for (int y = 0; y < height / 2; y += 5) // 화면 중간까지만 검사
+
+            BitmapData dBefore = before.LockBits(new Rectangle(0, 0, before.Width, before.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            BitmapData dAfter = after.LockBits(new Rectangle(0, 0, after.Width, after.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
             {
-                int diffCount = 0;
-                for (int x = 0; x < width; x += 10)
+                byte[] bBefore = new byte[dBefore.Stride * before.Height];
+                byte[] bAfter = new byte[dAfter.Stride * after.Height];
+                Marshal.Copy(dBefore.Scan0, bBefore, 0, bBefore.Length);
+                Marshal.Copy(dAfter.Scan0, bAfter, 0, bAfter.Length);
+
+                // 상단 경계선 찾기 (위에서 아래로)
+                for (int y = 0; y < height / 2; y += 5) // 화면 중간까지만 검사
                 {
-                    Color pixelBefore = before.GetPixel(x, y);
-                    Color pixelAfter = after.GetPixel(x, y);
-                    
-                    if (!AreColorsEqual(pixelBefore, pixelAfter))
+                    int rowBefore = y * dBefore.Stride;
+                    int rowAfter = y * dAfter.Stride;
+                    int diffCount = 0;
+
+                    for (int x = 0; x < width; x += 10)
                     {
-                        diffCount++;
+                        int oB = rowBefore + x * 4;
+                        int oA = rowAfter + x * 4;
+                        if (Math.Abs(bBefore[oB] - bAfter[oA]) > 10 ||
+                            Math.Abs(bBefore[oB + 1] - bAfter[oA + 1]) > 10 ||
+                            Math.Abs(bBefore[oB + 2] - bAfter[oA + 2]) > 10)
+                        {
+                            diffCount++;
+                        }
+                    }
+
+                    // 충분한 차이가 발견되면 스크롤 영역 시작점으로 간주
+                    if (diffCount > width / 100) // 1% 이상 차이나면
+                    {
+                        topBorder = Math.Max(0, y - 5); // 약간 위로 여유 공간
+                        break;
                     }
                 }
-                
-                // 충분한 차이가 발견되면 스크롤 영역 시작점으로 간주
-                if (diffCount > width / 100) // 1% 이상 차이나면
+
+                // 하단 경계선 찾기 (아래에서 위로)
+                for (int y = height - 1; y > height / 2; y -= 5)
                 {
-                    topBorder = Math.Max(0, y - 5); // 약간 위로 여유 공간
-                    break;
-                }
-            }
-            
-            // 하단 경계선 찾기 (아래에서 위로)
-            for (int y = height - 1; y > height / 2; y -= 5)
-            {
-                int diffCount = 0;
-                for (int x = 0; x < width; x += 10)
-                {
-                    Color pixelBefore = before.GetPixel(x, y);
-                    Color pixelAfter = after.GetPixel(x, y);
-                    
-                    if (!AreColorsEqual(pixelBefore, pixelAfter))
+                    int rowBefore = y * dBefore.Stride;
+                    int rowAfter = y * dAfter.Stride;
+                    int diffCount = 0;
+
+                    for (int x = 0; x < width; x += 10)
                     {
-                        diffCount++;
+                        int oB = rowBefore + x * 4;
+                        int oA = rowAfter + x * 4;
+                        if (Math.Abs(bBefore[oB] - bAfter[oA]) > 10 ||
+                            Math.Abs(bBefore[oB + 1] - bAfter[oA + 1]) > 10 ||
+                            Math.Abs(bBefore[oB + 2] - bAfter[oA + 2]) > 10)
+                        {
+                            diffCount++;
+                        }
+                    }
+
+                    if (diffCount > width / 100)
+                    {
+                        bottomBorder = Math.Min(height, y + 5); // 약간 아래로 여유 공간
+                        break;
                     }
                 }
-                
-                if (diffCount > width / 100)
-                {
-                    bottomBorder = Math.Min(height, y + 5); // 약간 아래로 여유 공간
-                    break;
-                }
             }
-            
-            // 대부분의 웹 브라우저는 좌우 전체 영역을 사용하므로 좌우 경계는 크게 신경쓰지 않음
-            
+            finally
+            {
+                before.UnlockBits(dBefore);
+                after.UnlockBits(dAfter);
+            }
+
             // 스크롤 영역이 너무 작으면 전체 영역 사용
             if (bottomBorder - topBorder < height / 4)
             {
                 return new Rectangle(0, 0, width, height);
             }
-            
+
             return new Rectangle(leftBorder, topBorder, rightBorder - leftBorder, bottomBorder - topBorder);
         }
         
@@ -1474,138 +1550,158 @@ namespace CatchCapture.Utilities
             return bestMatchHeight;
         }
         
-        // 두 이미지 영역을 비교하여 유사도 점수 반환 (0~1, 1이 완전 일치)
+        // 두 이미지 영역을 비교하여 유사도 점수 반환 (0~1, 1이 완전 일치 - LockBits 최적화)
         private static double CompareImageRegions(Bitmap img1, Bitmap img2, Rectangle rect1, Rectangle rect2)
         {
             int sampleWidth = Math.Min(rect1.Width, rect2.Width);
             int sampleHeight = Math.Min(rect1.Height, rect2.Height);
-            
+
             if (sampleWidth <= 0 || sampleHeight <= 0)
                 return 0;
-            
+
             int matchedPixels = 0;
             int totalPixels = 0;
-            
-            // 샘플링 간격 (성능 향상)
             int sampleStep = 3;
-            
-            for (int y = 0; y < sampleHeight; y += sampleStep)
+
+            BitmapData d1 = img1.LockBits(new Rectangle(0, 0, img1.Width, img1.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            BitmapData d2 = img2.LockBits(new Rectangle(0, 0, img2.Width, img2.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
             {
-                for (int x = 0; x < sampleWidth; x += sampleStep)
+                byte[] b1 = new byte[d1.Stride * img1.Height];
+                byte[] b2 = new byte[d2.Stride * img2.Height];
+                Marshal.Copy(d1.Scan0, b1, 0, b1.Length);
+                Marshal.Copy(d2.Scan0, b2, 0, b2.Length);
+
+                int maxY = Math.Min(sampleHeight, Math.Min(img1.Height - rect1.Y, img2.Height - rect2.Y));
+                int maxX = Math.Min(sampleWidth, Math.Min(img1.Width - rect1.X, img2.Width - rect2.X));
+
+                for (int y = 0; y < maxY; y += sampleStep)
                 {
-                    try
+                    int r1 = (rect1.Y + y) * d1.Stride;
+                    int r2 = (rect2.Y + y) * d2.Stride;
+                    for (int x = 0; x < maxX; x += sampleStep)
                     {
-                        Color c1 = img1.GetPixel(rect1.X + x, rect1.Y + y);
-                        Color c2 = img2.GetPixel(rect2.X + x, rect2.Y + y);
-                        
-                        if (AreColorsVeryClose(c1, c2))
+                        int o1 = r1 + (rect1.X + x) * 4;
+                        int o2 = r2 + (rect2.X + x) * 4;
+                        if (Math.Abs(b1[o1] - b2[o2]) <= 5 &&
+                            Math.Abs(b1[o1 + 1] - b2[o2 + 1]) <= 5 &&
+                            Math.Abs(b1[o1 + 2] - b2[o2 + 2]) <= 5)
+                        {
                             matchedPixels++;
-                        
+                        }
                         totalPixels++;
-                    }
-                    catch
-                    {
-                        // 인덱스 오류 무시
                     }
                 }
             }
-            
+            finally
+            {
+                img1.UnlockBits(d1);
+                img2.UnlockBits(d2);
+            }
+
             return totalPixels > 0 ? (double)matchedPixels / totalPixels : 0;
         }
-        
-        // 두 색상이 매우 유사한지 확인 (이미지 연결 부분 매칭용)
-        private static bool AreColorsVeryClose(Color c1, Color c2)
-        {
-            // 더 엄격한 색상 비교 (연결 부분에 사용)
-            return Math.Abs(c1.R - c2.R) <= 5 &&
-                   Math.Abs(c1.G - c2.G) <= 5 &&
-                   Math.Abs(c1.B - c2.B) <= 5;
-        }
-        
-        // 이미지 연결 부분을 블렌딩하여 매끄럽게 연결
+
+        // 이미지 연결 부분을 블렌딩하여 매끄럽게 연결 (LockBits 최적화)
         private static void BlendImagesAtSeam(Bitmap destImage, Bitmap sourceImage, int yPosition, int overlapHeight)
         {
-            // 블렌딩 영역이 없으면 처리 안함
             if (overlapHeight <= 0)
                 return;
-            
+
             int blendStartY = Math.Max(0, yPosition);
             int blendEndY = Math.Min(destImage.Height - 1, yPosition + overlapHeight);
-            
-            for (int y = blendStartY; y < blendEndY; y++)
+            int blendWidth = Math.Min(destImage.Width, sourceImage.Width);
+            if (blendEndY <= blendStartY || blendWidth <= 0) return;
+
+            BitmapData dd = destImage.LockBits(new Rectangle(0, 0, destImage.Width, destImage.Height), ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+            BitmapData sd = sourceImage.LockBits(new Rectangle(0, 0, sourceImage.Width, sourceImage.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
             {
-                // 블렌딩 계수 (0~1): 위쪽은 기존 이미지 비중이 높고, 아래쪽은 새 이미지 비중이 높게
-                float blendFactor = (float)(y - blendStartY) / (blendEndY - blendStartY);
-                
-                for (int x = 0; x < Math.Min(destImage.Width, sourceImage.Width); x++)
+                byte[] db = new byte[dd.Stride * destImage.Height];
+                byte[] sb = new byte[sd.Stride * sourceImage.Height];
+                Marshal.Copy(dd.Scan0, db, 0, db.Length);
+                Marshal.Copy(sd.Scan0, sb, 0, sb.Length);
+
+                for (int y = blendStartY; y < blendEndY; y++)
                 {
-                    try
+                    int sourceY = y - yPosition;
+                    if (sourceY < 0 || sourceY >= sourceImage.Height) continue;
+
+                    float blendFactor = (float)(y - blendStartY) / (blendEndY - blendStartY);
+                    float invFactor = 1f - blendFactor;
+                    int dr = y * dd.Stride;
+                    int sr = sourceY * sd.Stride;
+
+                    for (int x = 0; x < blendWidth; x++)
                     {
-                        // 기존 이미지의 픽셀
-                        Color destColor = destImage.GetPixel(x, y);
-                        
-                        // 새 이미지의 픽셀 (y 위치 조정)
-                        int sourceY = (y - yPosition);
-                        if (sourceY >= 0 && sourceY < sourceImage.Height)
-                        {
-                            Color sourceColor = sourceImage.GetPixel(x, sourceY);
-                            
-                            // 두 색상을 블렌딩
-                            int r = (int)(destColor.R * (1 - blendFactor) + sourceColor.R * blendFactor);
-                            int g = (int)(destColor.G * (1 - blendFactor) + sourceColor.G * blendFactor);
-                            int b = (int)(destColor.B * (1 - blendFactor) + sourceColor.B * blendFactor);
-                            
-                            // 블렌딩된 색상 적용
-                            destImage.SetPixel(x, y, Color.FromArgb(255, r, g, b));
-                        }
-                    }
-                    catch
-                    {
-                        // 인덱스 오류 무시
+                        int o = x * 4;
+                        int di = dr + o;
+                        int si = sr + o;
+                        db[di]     = (byte)(db[di] * invFactor + sb[si] * blendFactor);
+                        db[di + 1] = (byte)(db[di + 1] * invFactor + sb[si + 1] * blendFactor);
+                        db[di + 2] = (byte)(db[di + 2] * invFactor + sb[si + 2] * blendFactor);
+                        db[di + 3] = 255;
                     }
                 }
+
+                Marshal.Copy(db, 0, dd.Scan0, db.Length);
+            }
+            finally
+            {
+                destImage.UnlockBits(dd);
+                sourceImage.UnlockBits(sd);
             }
         }
 
-        // 두 이미지의 유사도 계산 (0~1 사이 값, 1이 완전 동일)
+        // 두 이미지의 유사도 계산 (0~1 사이 값, 1이 완전 동일 - LockBits 최적화)
         private static double CalculateImageSimilarity(Bitmap img1, Bitmap img2)
         {
             int sampleWidth = Math.Min(img1.Width, img2.Width);
             int sampleHeight = Math.Min(img1.Height, img2.Height);
-            
+
             if (sampleWidth <= 0 || sampleHeight <= 0)
                 return 0;
-            
+
             int matchedPixels = 0;
             int totalPixels = 0;
-            int samplingRate = 10; // 성능을 위한 샘플링
-            
-            // 이미지 전체 유사도 검사
-            for (int y = 0; y < sampleHeight; y += samplingRate)
+            int samplingRate = 10;
+
+            BitmapData d1 = img1.LockBits(new Rectangle(0, 0, img1.Width, img1.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            BitmapData d2 = img2.LockBits(new Rectangle(0, 0, img2.Width, img2.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
             {
-                for (int x = 0; x < sampleWidth; x += samplingRate)
+                byte[] b1 = new byte[d1.Stride * img1.Height];
+                byte[] b2 = new byte[d2.Stride * img2.Height];
+                Marshal.Copy(d1.Scan0, b1, 0, b1.Length);
+                Marshal.Copy(d2.Scan0, b2, 0, b2.Length);
+
+                for (int y = 0; y < sampleHeight; y += samplingRate)
                 {
-                    try
+                    int r1 = y * d1.Stride;
+                    int r2 = y * d2.Stride;
+                    for (int x = 0; x < sampleWidth; x += samplingRate)
                     {
-                        Color c1 = img1.GetPixel(x, y);
-                        Color c2 = img2.GetPixel(x, y);
-                        
-                        // 색상 유사도 계산
-                        if (AreColorsSimilar(c1, c2, 10)) // 10은 색상 차이 허용 임계값
+                        int o1 = r1 + x * 4;
+                        int o2 = r2 + x * 4;
+                        if (Math.Abs(b1[o1] - b2[o2]) <= 10 &&
+                            Math.Abs(b1[o1 + 1] - b2[o2 + 1]) <= 10 &&
+                            Math.Abs(b1[o1 + 2] - b2[o2 + 2]) <= 10)
+                        {
                             matchedPixels++;
-                        
+                        }
                         totalPixels++;
-                    }
-                    catch
-                    {
-                        // 인덱스 오류 무시
                     }
                 }
             }
-            
+            finally
+            {
+                img1.UnlockBits(d1);
+                img2.UnlockBits(d2);
+            }
+
             return totalPixels > 0 ? (double)matchedPixels / totalPixels : 0;
         }
-        
+
         // 두 색상의 유사도 검사 (임계값 내의 차이만 허용)
         private static bool AreColorsSimilar(Color c1, Color c2, int threshold)
         {

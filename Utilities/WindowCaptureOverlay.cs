@@ -216,8 +216,9 @@ namespace CatchCapture.Utilities
                 }
                 else if (wParam == (IntPtr)WM_RBUTTONDOWN)
                 {
-                    // 우클릭 시 취소
-                    Dispatcher.Invoke(() => {
+                    // 우클릭 시 취소 (저수준 훅 내 동기 Invoke 방지)
+                    Dispatcher.BeginInvoke(() => {
+                        if (!IsLoaded) return;
                         DialogResult = false;
                         Close();
                     });
@@ -254,9 +255,10 @@ namespace CatchCapture.Utilities
 
             currentTargetWindow = hWnd;
             
-            // UI 업데이트는 Dispatcher를 통해
-            Dispatcher.Invoke(() =>
+            // UI 업데이트는 비동기 Dispatch (WH_MOUSE_LL 훅 블로킹 방지)
+            Dispatcher.BeginInvoke(() =>
             {
+                if (!IsLoaded) return;
                 // 좌표 변환
                 var topLeft = PointFromScreen(new Point(rect.Left, rect.Top));
                 var bottomRight = PointFromScreen(new Point(rect.Right, rect.Bottom));

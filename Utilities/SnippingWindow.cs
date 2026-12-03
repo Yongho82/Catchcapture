@@ -82,7 +82,11 @@ namespace CatchCapture.Utilities
         // Magnifier UI extras
         private TextBlock? coordsTextBlock;
         private Rectangle? colorPreviewRect;
+        private SolidColorBrush? _colorPreviewBrush;
         private TextBlock? colorValueTextBlock;
+        private readonly byte[] _magnifierPixelBuffer = new byte[4];
+        private int _lastMagnifierX = int.MinValue;
+        private int _lastMagnifierY = int.MinValue;
         private bool isColorHexFormat = true;
         private Color lastHoverColor = Colors.Transparent;
         private bool isOverlayMode = false; // [추가] 오버레이 모드(투명창) 여부 확인
@@ -697,12 +701,13 @@ namespace CatchCapture.Utilities
                     Margin = new Thickness(0, 5, 0, 5)
                 };
                 
+                _colorPreviewBrush = new SolidColorBrush(Colors.White);
                 colorPreviewRect = new Rectangle
                 {
                     Width = 14, Height = 14,
                     Stroke = Brushes.White,
                     StrokeThickness = 1,
-                    Fill = Brushes.White,
+                    Fill = _colorPreviewBrush,
                     Margin = new Thickness(0, 0, 8, 0),
                     VerticalAlignment = VerticalAlignment.Center
                 };
@@ -926,10 +931,13 @@ namespace CatchCapture.Utilities
                     {
                         var token = _captureCts.Token;
                         var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+                        var captureRect = SelectedArea;
+                        int centerX = globalX + pxWidth / 2;
+                        int centerY = globalY + pxHeight / 2;
                         this.UpdateLayout(); // UI 상태 강제 갱신
                         BeginExcludeFromCapture(hwnd);
 
-                        // 백그라운드에서 캡처 후 창 닫기
+                        // ★ 최적화: 전체 가상 화면 대신 선택 영역(captureRect)만 직접 캡처하고 메타데이터도 백그라운드에서 조회
                         _ = Task.Run(() =>
                         {
                             try
@@ -938,18 +946,47 @@ namespace CatchCapture.Utilities
                                 Thread.Sleep(40); // UI 업데이트 대기 시간 확보 (빨간 선 제거 반영)
                                 if (token.IsCancellationRequested) return;
 
-                                var fullScreen = ScreenCaptureUtility.CaptureScreen();
+                                var capturedArea = ScreenCaptureUtility.CaptureArea(captureRect);
+                                var capturedMeta = ScreenCaptureUtility.GetWindowAtPoint(centerX, centerY);
 
                                 Dispatcher.BeginInvoke(() =>
                                 {
                                     EndExcludeFromCapture(hwnd);
                                     if (_isClosing || disposed || token.IsCancellationRequested) return;
 
-                                    if (fullScreen != null)
+                                    if (capturedArea != null)
                                     {
-                                        if (fullScreen.CanFreeze) fullScreen.Freeze();
-                                        screenCapture = fullScreen;
-                                        CreateFrozenImage(pxWidth, pxHeight, globalX, globalY);
+                                        if (capturedArea.CanFreeze) capturedArea.Freeze();
+                                        _originalCroppedImage = capturedArea;
+
+                                        if (_cornerRadius > 0)
+                                        {
+                                            var s = Settings.Load();
+                                            Color edgeColor = Colors.Red;
+                                            try { edgeColor = (Color)ColorConverter.ConvertFromString(s.EdgeLineColor); } catch { }
+
+                                            SelectedFrozenImage = EdgeCaptureHelper.CreateEdgeLineCapture(
+                                                capturedArea,
+                                                _cornerRadius,
+                                                s.EdgeBorderThickness,
+                                                edgeColor,
+                                                s.HasEdgeShadow,
+                                                s.EdgeShadowBlur,
+                                                s.EdgeShadowDepth,
+                                                s.EdgeShadowOpacity
+                                            );
+                                        }
+                                        else
+                                        {
+                                            SelectedFrozenImage = capturedArea;
+                                        }
+
+                                        if (capturedMeta.AppName != "Unknown" && capturedMeta.Title != "Unknown")
+                                        {
+                                            _sourceApp = capturedMeta.AppName;
+                                            _sourceTitle = capturedMeta.Title;
+                                        }
+
                                         try { DialogResult = true; } catch { }
                                     }
                                     else
@@ -1012,20 +1049,24 @@ namespace CatchCapture.Utilities
 
                     if (cropRect.Width > 0 && cropRect.Height > 0)
                     {
+                        // ★ 최적화: DrawingVisual + RenderTargetBitmap 재렌더링 대신 직접 픽셀 복사로 분리
                         var tempCrop = new CroppedBitmap(screenCapture, cropRect);
-                        
-                        var visual = new DrawingVisual();
-                        using (var ctx = visual.RenderOpen())
-                        {
-                            ctx.DrawImage(tempCrop, new Rect(0, 0, cropRect.Width, cropRect.Height));
-                        }
-                        
-                        var dpi = VisualTreeHelper.GetDpi(this);
-                        var rtb = new RenderTargetBitmap(cropRect.Width, cropRect.Height, dpi.PixelsPerDip * 96, dpi.PixelsPerDip * 96, PixelFormats.Pbgra32);
-                        rtb.Render(visual);
-                        rtb.Freeze();
+                        int stride = (tempCrop.PixelWidth * tempCrop.Format.BitsPerPixel + 7) / 8;
+                        byte[] pixels = new byte[stride * tempCrop.PixelHeight];
+                        tempCrop.CopyPixels(pixels, stride, 0);
 
-                        _originalCroppedImage = rtb; // [추가] 원본 저장
+                        var cropped = BitmapSource.Create(
+                            tempCrop.PixelWidth,
+                            tempCrop.PixelHeight,
+                            96,
+                            96,
+                            tempCrop.Format,
+                            tempCrop.Palette,
+                            pixels,
+                            stride);
+                        if (cropped.CanFreeze) cropped.Freeze();
+
+                        _originalCroppedImage = cropped; // [추가] 원본 저장
 
                         // 엣지 캡처 적용: 반지름이 0보다 크면 저장된 엣지 설정을 모두 적용
                         if (_cornerRadius > 0)
@@ -1035,7 +1076,7 @@ namespace CatchCapture.Utilities
                             try { edgeColor = (Color)ColorConverter.ConvertFromString(s.EdgeLineColor); } catch { }
 
                             SelectedFrozenImage = EdgeCaptureHelper.CreateEdgeLineCapture(
-                                rtb,
+                                cropped,
                                 _cornerRadius,
                                 s.EdgeBorderThickness,
                                 edgeColor,
@@ -1047,7 +1088,7 @@ namespace CatchCapture.Utilities
                         }
                         else
                         {
-                            SelectedFrozenImage = rtb;
+                            SelectedFrozenImage = cropped;
                         }
                     }
                 }
@@ -1055,18 +1096,42 @@ namespace CatchCapture.Utilities
             catch { /* ignore crop errors */ }
 
             // 선택한 영역의 중심점에서 창 메타데이터 캡처
-            try
+            int centerX = globalX + pxWidth / 2;
+            int centerY = globalY + pxHeight / 2;
+            if (instantEditMode)
             {
-                int centerX = globalX + pxWidth / 2;
-                int centerY = globalY + pxHeight / 2;
-                var capturedMeta = ScreenCaptureUtility.GetWindowAtPoint(centerX, centerY);
-                if (capturedMeta.AppName != "Unknown" && capturedMeta.Title != "Unknown")
+                // 즉시 편집 툴바 표시 지연을 막기 위해 백그라운드에서 창 메타데이터 조회
+                _ = Task.Run(() =>
                 {
-                    _sourceApp = capturedMeta.AppName;
-                    _sourceTitle = capturedMeta.Title;
-                }
+                    try
+                    {
+                        var capturedMeta = ScreenCaptureUtility.GetWindowAtPoint(centerX, centerY);
+                        if (capturedMeta.AppName != "Unknown" && capturedMeta.Title != "Unknown")
+                        {
+                            Dispatcher.BeginInvoke(() =>
+                            {
+                                if (_isClosing || disposed) return;
+                                _sourceApp = capturedMeta.AppName;
+                                _sourceTitle = capturedMeta.Title;
+                            });
+                        }
+                    }
+                    catch { /* fallback to initial metadata */ }
+                });
             }
-            catch { /* fallback to initial metadata */ }
+            else
+            {
+                try
+                {
+                    var capturedMeta = ScreenCaptureUtility.GetWindowAtPoint(centerX, centerY);
+                    if (capturedMeta.AppName != "Unknown" && capturedMeta.Title != "Unknown")
+                    {
+                        _sourceApp = capturedMeta.AppName;
+                        _sourceTitle = capturedMeta.Title;
+                    }
+                }
+                catch { /* fallback to initial metadata */ }
+            }
         }
         
         // 리팩토링된 오버레이 클래스 사용 (필드 중복 정의 제거)
@@ -1176,14 +1241,15 @@ namespace CatchCapture.Utilities
                     {
                         if (centerX >= 0 && centerY >= 0 && centerX < magSource.PixelWidth && centerY < magSource.PixelHeight)
                         {
-                            byte[] pixels = new byte[4]; 
                             var rect = new Int32Rect(centerX, centerY, 1, 1);
                             try 
                             {
-                                magSource.CopyPixels(rect, pixels, 4, 0);
-                                lastHoverColor = Color.FromRgb(pixels[2], pixels[1], pixels[0]);
+                                magSource.CopyPixels(rect, _magnifierPixelBuffer, 4, 0);
+                                lastHoverColor = Color.FromRgb(_magnifierPixelBuffer[2], _magnifierPixelBuffer[1], _magnifierPixelBuffer[0]);
                                 
-                                if (colorPreviewRect != null) 
+                                if (_colorPreviewBrush != null)
+                                    _colorPreviewBrush.Color = lastHoverColor;
+                                else if (colorPreviewRect != null)
                                     colorPreviewRect.Fill = new SolidColorBrush(lastHoverColor);
                                 
                                 UpdateColorInfoText();
@@ -1191,9 +1257,11 @@ namespace CatchCapture.Utilities
                             catch { }
                         }
 
-                        // 3. Update Coords Text
-                        if (coordsTextBlock != null)
+                        // 3. Update Coords Text (only when coordinates actually changed)
+                        if (coordsTextBlock != null && (centerX != _lastMagnifierX || centerY != _lastMagnifierY))
                         {
+                            _lastMagnifierX = centerX;
+                            _lastMagnifierY = centerY;
                             coordsTextBlock.Text = $"({centerX}, {centerY})";
                         }
                     }
