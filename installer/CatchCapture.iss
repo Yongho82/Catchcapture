@@ -1,11 +1,22 @@
 ﻿#define MyAppName "CatchCapture"
-#define MyAppVersion "1.0.1"
+#define MyAppVersion "1.0.6"
 #define MyAppPublisher "Ezupsoft"
 #define MyAppExeName "CatchCapture.exe"
 #define IsBeta "false"
 
-; Inno Setup script for CatchCapture
-; NOTE: Inno Setup uses .ico for icons. Convert icons\catcha.icns to .ico (e.g., icons\catcha.ico).
+#if DirExists("D:\BuildCache\Catchcapture\publish_folder")
+  #define PublishDir "D:\BuildCache\Catchcapture\publish_folder"
+#else
+  #define PublishDir "..\publish_folder"
+#endif
+
+#if DirExists("D:\")
+  #define InstallerOutDir "D:\BuildCache\Catchcapture\InstallerOutput"
+#else
+  #define InstallerOutDir "dist"
+#endif
+
+; Inno Setup script for CatchCapture (Self-Contained, Non-Admin User Install)
 
 [Setup]
 AppId={{A5A0FAF0-6D1F-4F4E-B2A6-9B8F0F5D2E31}}
@@ -19,8 +30,9 @@ AppId={{A5A0FAF0-6D1F-4F4E-B2A6-9B8F0F5D2E31}}
   AppVerName={#MyAppName} {#MyAppVersion}
 #endif
 AppPublisher={#MyAppPublisher}
-DefaultDirName={localappdata}\{#MyAppName}
-PrivilegesRequired=admin
+; Program Files 대신 사용자 로컬 경로에 설치 (자동 저장/쓰기 권한 문제 및 관리자 권한 UAC 팝업 방지)
+DefaultDirName={localappdata}\Programs\{#MyAppName}
+PrivilegesRequired=lowest
 #if IsBeta == "true"
   DefaultGroupName={#MyAppName} Beta
 #else
@@ -33,14 +45,17 @@ DisableProgramGroupPage=no
 #else
   OutputBaseFilename=CatchCapture-Setup
 #endif
-OutputDir=dist
-Compression=lzma2
+OutputDir={#InstallerOutDir}
+Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-ArchitecturesInstallIn64BitMode=x64
+ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=force
-; Installer icon
+; Installer & wizard branding images
 SetupIconFile=..\icons\catcha.ico
+WizardImageFile=Resources\wizard_banner.bmp
+WizardSmallImageFile=Resources\wizard_small.bmp
+WizardImageStretch=yes
 ; Uninstall icon in Control Panel
 UninstallDisplayIcon={app}\{#MyAppExeName}
 
@@ -67,17 +82,12 @@ Name: "thai"; MessagesFile: "Languages\Thai.isl"
 Name: "vietnamese"; MessagesFile: "Languages\Vietnamese.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "startmenu"; Description: "{cm:CreateQuickLaunchIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-; dotnet build/publish output - Use the relative path from the script
-Source: "..\publish_folder\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
-; Include icons if needed at runtime
-Source: "..\icons\*"; DestDir: "{app}\icons"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
-
-; .NET 8.0 Desktop Runtime 설치 파일 (Resources 폴더에서 가져오기)
-Source: "Resources\windowsdesktop-runtime-8.0.11-win-x64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
+; Self-contained dotnet publish output (includes .NET 8 runtime & icons)
+Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 ; FFmpeg (동영상 녹화/변환용)
 Source: "Resources\ffmpeg.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
@@ -112,15 +122,11 @@ Source: "Resources\ffmpeg.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsou
 #endif
 
 [Run]
-; .NET 런타임 설치 (조용히 설치)
-; /install /passive /norestart 옵션으로 사용자 개입 없이 설치
-Filename: "{tmp}\windowsdesktop-runtime-8.0.11-win-x64.exe"; Parameters: "/install /passive /norestart"; StatusMsg: ".NET Desktop Runtime 8.0.11 설치 중..."; 
-
-; 설치 완료 후 실행 옵션
+; Self-contained 배포이므로 별도 .NET 런타임 설치 없이 설치 완료 후 바로 실행
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
-// 기존 버전 삭제 로직
+// 구버전(1.0.1 등 기존 경로) 업그레이드 시 이전 설치만 정리하고 사용자 데이터({localappdata}\CatchCapture)는 보존
 function GetUninstallString(): String;
 var
   sUnInstPath: String;
@@ -129,10 +135,8 @@ begin
   sUnInstPath := '';
   sUnInstPathKey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{{A5A0FAF0-6D1F-4F4E-B2A6-9B8F0F5D2E31}}_is1';
   
-  // 레지스트리에서 언인스톨러 경로 찾기 (Current User)
   if RegQueryStringValue(HKCU, sUnInstPathKey, 'UninstallString', sUnInstPath) then
     Result := sUnInstPath
-  // 레지스트리에서 언인스톨러 경로 찾기 (Local Machine - 관리자 권한 설치 시)
   else if RegQueryStringValue(HKLM, sUnInstPathKey, 'UninstallString', sUnInstPath) then
     Result := sUnInstPath
   else
@@ -149,23 +153,10 @@ begin
   
   if sUnInstallString <> '' then
   begin
-    // 기존 버전 발견 시 삭제 진행
-    // /SILENT: UI 최소화, /SUPPRESSMSGBOXES: 메시지 박스 숨김
     sUnInstallString := RemoveQuotes(sUnInstallString);
-    if Exec(sUnInstallString, '/SILENT /NORESTART /SUPPRESSMSGBOXES', '', SW_HIDE, ewWaitUntilTerminated, iResultCode) then
-    begin
-      // 삭제 성공
-    end
-    else
-    begin
-      // 삭제 실패 시에도 설치는 계속 진행할지 여부 결정 (여기서는 계속 진행)
-    end;
+    Exec(sUnInstallString, '/SILENT /NORESTART /SUPPRESSMSGBOXES', '', SW_HIDE, ewWaitUntilTerminated, iResultCode);
   end;
 end;
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\*"
-; LocalAppData 설정 파일 삭제
-Type: filesandordirs; Name: "{localappdata}\CatchCapture"
-; Roaming AppData 설정 파일 삭제 (레거시)
-Type: filesandordirs; Name: "{userappdata}\CatchCapture"

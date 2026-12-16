@@ -1,0 +1,7 @@
+<Project>
+  <!-- D 드라이브(외장하드)가 연결되어 있으면 빌드 캐시(obj/bin)를 D로 보내고, 분리되면 자동으로 C 기본 경로로 폴백 -->
+  <PropertyGroup Condition="Exists('D:\') And '$(MSBuildProjectExtension)' == '.csproj'">
+    <BaseIntermediateOutputPath>D:\BuildCache\Catchcapture\$(MSBuildProjectName)\obj\</BaseIntermediateOutputPath>
+    <BaseOutputPath>D:\BuildCache\Catchcapture\$(MSBuildProjectName)\bin\</BaseOutputPath>
+  </PropertyGroup>
+</Project>

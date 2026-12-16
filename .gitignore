@@ -24,8 +24,10 @@ status.txt
 pull_output.txt
 build_error.txt
 
-# Installer
+# Installer & Publish outputs
 installer/dist/
+installer/Output/
+publish_folder/
 
 # Large binaries in Resources
 **/Resources/*.exe

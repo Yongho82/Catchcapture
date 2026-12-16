@@ -1294,14 +1294,41 @@ public partial class MainWindow : Window
     private const string CatchNotePackageFamilyName = "Ezupsoft.64686C39252F7_ckdjm8rc0qw2j";
     private const string CatchNoteAppUserModelId = "Ezupsoft.64686C39252F7_ckdjm8rc0qw2j!catchnotes";
     private const string CatchNoteStoreUrl = "https://apps.microsoft.com/detail/9PPMJKMTBQGM?hl=ko-kr&gl=KR&ocid=pdpshare";
+    private bool _isLaunchingCatchNote = false;
 
     [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
     private static extern int SHParseDisplayName(string pszName, IntPtr pbc, out IntPtr ppidl, uint sfgaoIn, out uint psfgaoOut);
 
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
     public async void BtnCatchNoteStore_Click(object sender, RoutedEventArgs e)
     {
+        if (_isLaunchingCatchNote) return;
+        _isLaunchingCatchNote = true;
+
         try
         {
+            // 이미 실행 중인 캐치노트가 있으면 중복 실행하지 않고 기존 창 활성화 (트레이 상태면 안내)
+            var (isRunning, activated) = TryActivateRunningCatchNotes();
+            if (isRunning)
+            {
+                if (!activated)
+                {
+                    var guide = new CatchCapture.Utilities.GuideWindow(
+                        "캐치노트가 이미 트레이에서 실행 중입니다.\n작업 표시줄 트레이 아이콘을 클릭해 주세요.",
+                        TimeSpan.FromSeconds(2.2));
+                    guide.Show();
+                }
+                return;
+            }
+
             if (await TryLaunchInstalledCatchNotesAsync())
             {
                 return;
@@ -1317,6 +1344,53 @@ public partial class MainWindow : Window
         {
             MessageBox.Show($"{ex.Message}", LocalizationManager.GetString("Error"), MessageBoxButton.OK, MessageBoxImage.Error);
         }
+        finally
+        {
+            _isLaunchingCatchNote = false;
+        }
+    }
+
+    private static (bool isRunning, bool activated) TryActivateRunningCatchNotes()
+    {
+        const int SW_SHOW = 5;
+        const int SW_RESTORE = 9;
+
+        foreach (var procName in new[] { "catch_notes", "CatchNotes", "CatchNote" })
+        {
+            Process[]? procs = null;
+            try
+            {
+                procs = Process.GetProcessesByName(procName);
+                if (procs.Length == 0) continue;
+
+                foreach (var proc in procs)
+                {
+                    IntPtr hWnd = proc.MainWindowHandle;
+                    if (hWnd != IntPtr.Zero)
+                    {
+                        ShowWindow(hWnd, IsIconic(hWnd) ? SW_RESTORE : SW_SHOW);
+                        SetForegroundWindow(hWnd);
+                        return (true, true);
+                    }
+                }
+
+                // 프로세스는 살아 있지만 창 핸들이 없음 (트레이 숨김 상태) -> 2중 실행 방지
+                return (true, false);
+            }
+            catch { }
+            finally
+            {
+                if (procs != null)
+                {
+                    foreach (var p in procs)
+                    {
+                        try { p.Dispose(); } catch { }
+                    }
+                }
+            }
+        }
+
+        return (false, false);
     }
 
     private static async Task<bool> TryLaunchInstalledCatchNotesAsync()
